@@ -1,0 +1,22 @@
+canvas|1200 800
+object|wave|1200 520
+path|Волна|0 0 1200 520|#F7D6AE|brush=3|fill=#238F94|knots=0,208,0,208,420,-36 777,182,585,383,940,11 1200,92,1119,5,1200,92 1200,520,1200,520,1200,520 0,520,0,520,0,520|closed=1|noise=8
+path|Гребень|0 0 1200 520|#FFE4BA|brush=2|knots=0,221,0,221,420,-23 777,195,585,396,940,24 1200,105,1119,18,1200,105
+endobject
+rect|Бумага|0 0 1200 800|#FFECCE|to=#F7AA7F|noise=8
+ellipse|Диск|704 125 352 352|#F76030|to=#CB3B2A|noise=9|warp=push:315,120,160,20,45,65
+group|Прибой
+smart|Дальний план|0 236 1200 520|#FFFFFF|ref=wave|gallery=frost:30
+smart|Средний план|0 300 1200 520|#FFFFFF|ref=wave|gallery=cyan:90|gain=-38|mesh=0,0 0,0 14,20 0,0 0,25 5,0 0,0 0,0 0,0
+smart|Берег|0 365 1200 520|#FFFFFF|ref=wave|gain=-85|quad=0 0 1200 40 1200 520 0 520
+end
+group|Набор
+text|Место|58 35 750 42|#103646|size=14|text=СЕРИЯ   /   БЕЛОЕ МОРЕ|spacing=3
+text|Номер|865 35 277 42|#103646|size=14|text=№  03    —    2026|align=right|spacing=3
+rect|Линия|60 96 1080 2|#103646
+text|Заголовок|50 120 730 188|#0C3546|font=serif|text=Прилив|size=115|weight=regular|spacing=-5|kern=1,-2
+text|Подпись|60 303 570 53|#103646|text=П О Л Е В О Й    Д Н Е В Н И К|size=16|spacing=1
+paint|Блики|0 0 1200 800|#FFF3D6|brush=8|hardness=95|interval=95|scatter=155|jitter=68|roundness=38|samples=760,540,15 820,529,100 914,510,100 975,484,25
+text|Координаты|59 710 730 55|#FFF1C9|text=64° 32'    /    40° 31'|size=16|spacing=3
+text|Низ|791 704 350 65|#FFF1C9|font=serif|weight=regular|text=Aino Studio|align=right|slant=18|size=23
+end

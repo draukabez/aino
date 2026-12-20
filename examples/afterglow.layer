@@ -1,0 +1,16 @@
+canvas|960 600
+rect|Ink|0 0 960 600|#272344|to=#070C1B|axis=diagonal|noise=6
+group|Light
+ellipse|Halo|492 -42 664 664|#353060|to=#19173200|axis=radial|blend=screen
+ellipse|Saturn|555 68 460 460|#FFEC86|to=#FF4639|axis=diagonal|noise=9|shadow=0 12 55 #FF521B50
+ellipse|Umbra|658 84 445 445|#20203E|to=#0E0B22|axis=diagonal|noise=9
+ellipse|Ring|375 230 825 130|#FFE3A0|ring=2|angle=-23
+ellipse|Moon|495 340 66 66|#FFE6A5|to=#F45044|axis=diagonal|noise=5|shadow=0 8 15 #120A3270
+end
+rect|Rule|48 64 864 1|#FDECC9BB
+text|Caption|48 22 430 35|#FDECC9|text=CELESTIAL    /    02|size=14|spacing=3
+text|Index|662 22 250 35|#FDECC9|text=23°17 N|size=14|spacing=3|align=right
+text|Headline|46 158 569 267|#FFEFCF|size=99|text=AFTER\nGLOW|spacing=-3|leading=116|bevel=3|depth=55|shadow=0 9 10 #0C061F66
+rect|Label|48 511 253 43|#FA7043|radius=22|border=1|bordercolor=#FFB489
+text|Series|48 511 253 43|#211629|size=14|text=ОРБИТА   2026|align=center|spacing=3
+adjust|Finish|0 0 960 600|#FFFFFF|curve=0,0 64,60 185,194 255,255|temp=4|vignette=10

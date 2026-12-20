@@ -1,0 +1,12 @@
+canvas|960 960
+rect|Backdrop|0 0 960 960|#111116|noise=5
+group|Орбита
+ellipse|Corona|95 95 770 770|#A683FF|to=#5932FF00|axis=radial|blend=screen
+ellipse|Glass|185 185 590 590|#1D1633|to=#A774FF|axis=diagonal|shadow=0 15 38 #AB81FACC
+ellipse|Light|180 180 600 600|#EDE6FF|ring=4|blur=2
+rect|Stripe|180 463 600 82|#CCFA51|mask=ellipse 0 -283 600 600
+text|Логотип|0 300 960 163|#FFFFFF|size=118|text=СИГНАЛ|align=center|spacing=-5
+text|Подпись|0 476 960 54|#17151A|size=24|text=ЭЛЕКТРОННАЯ МУЗЫКА|align=center|spacing=3
+end
+text|Mark|45 45 870 50|#CCFA51|size=21|text=STEREO     /     001|spacing=2
+text|Credits|45 865 870 50|#FFFFFF|size=21|text=33  RPM     —     SIDE A|spacing=2|align=right

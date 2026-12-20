@@ -1,0 +1,7 @@
+canvas|640 360
+rect|Background|0 0 640 360|#10101C|to=#37215D|axis=diagonal
+group|Заголовок
+ellipse|Halo|170 30 300 300|#BD68FF|to=#33009900|axis=radial|blend=screen
+text|Привет|0 120 640 100|#FFFFFF|size=67|text=Привет, мир|align=center
+text|Caption|0 245 640 30|#FFE3FF|size=14|text=AINO   /   RATTLE|spacing=3|align=center
+end

@@ -1,0 +1,25 @@
+canvas|1200 800
+group|Horizon
+rect|Sky|0 0 1200 800|#F5EDD9|to=#F7B669|noise=7
+ellipse|Sun|662 174 396 396|#FF8D22|to=#EF3217|noise=6
+ellipse|Orbit|632 144 456 456|#AD4F2C|ring=1|opacity=68
+ellipse|Satellite|1051 247 15 15|#162B37
+stroke|Jet trail|0 0 1200 800|#FFFFFF|points=0,543 545,399 795,334|brush=3|opacity=80
+polygon|Highlands|0 0 1200 800|#D67445|noise=9|points=0,434 110,420 164,427 403,355 542,409 642,401 851,469 932,421 1030,438 1200,342 1200,800 0,800
+polygon|West ridge|0 0 1200 800|#B8452E|noise=7|points=0,352 84,371 152,399 290,440 376,432 553,510 787,557 1200,530 1200,800 0,800
+polygon|East ridge|0 0 1200 800|#674044|noise=6|points=0,582 228,537 390,549 483,529 560,536 727,475 793,477 868,447 976,451 1200,381 1200,800 0,800
+polygon|Pass|0 0 1200 800|#344455|noise=7|points=0,437 85,448 192,505 257,512 426,589 492,582 620,617 912,529 1200,511 1200,800 0,800
+polygon|Shadow|0 0 1200 800|#162F3D|noise=5|points=0,606 159,561 390,657 540,650 755,579 831,576 924,542 1038,518 1200,439 1200,800 0,800
+polygon|Foreground|0 0 1200 800|#0B202A|noise=4|points=0,567 80,605 162,618 319,670 420,661 553,685 750,655 935,604 1010,605 1200,551 1200,800 0,800
+end
+group|Typography
+polygon|Peak|59 46 58 36|#122936|points=0,34 19,1 27,15 35,1 55,34 38,34 27,17 17,34
+text|Collection|132 47 420 32|#122936|size=15|text=FIELD NOTES    /    VOL. 01|spacing=2
+text|Index|823 47 312 32|#122936|size=15|text=46°31 N     12°03 E|spacing=2|align=right
+rect|Hairline|60 103 1078 2|#122936
+text|Altitude|52 119 1000 177|#102835|size=119|spacing=-4|text=ALTITUDE
+text|Subtitle|63 288 690 42|#122936|size=18|spacing=4|text=THE DOLOMITES   /   ITALY
+rect|Rule|61 703 1076 1|#EFE1C7|opacity=60
+text|Edition|61 724 561 40|#F4DEC0|size=16|spacing=3|text=ALPINE SERIES     +     2026
+text|Imprint|790 724 347 40|#F4DEC0|size=16|spacing=2|align=right|text=01    —    06
+end
