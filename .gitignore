@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+layer-output/
+out/
+.DS_Store
+.idea/

@@ -1,0 +1,5 @@
+*.rt text eol=lf
+*.sh text eol=lf
+*.cmd text eol=crlf
+bin/aino binary
+bin/layer text eol=lf
