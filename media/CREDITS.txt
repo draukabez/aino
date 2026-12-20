@@ -1,0 +1,22 @@
+Aino Studio 0.3.2   /   From scratch
+
+01  Puppy to ginger cat
+Sina, Dog123454.jpg, CC0
+https://commons.wikimedia.org/wiki/File:Dog123454.jpg
+The puppy was replaced with a ginger cat. Grass patches, foreground blades and shadows were composited in Aino.
+
+02  Orange to pomegranate
+Soundharya Jaisankar, Frtpsk.jpg, CC BY 4.0
+https://commons.wikimedia.org/wiki/File:Frtpsk.jpg
+https://creativecommons.org/licenses/by/4.0/
+The photo was resized. The upper orange was replaced with a pomegranate, with new shadows, texture and reflected light. The video includes cropped views. Retain the credit, source, license and description of changes when sharing this photo or its adaptation.
+
+03  Latte to lemon tea
+Matt Hoffman, Latte artwork cincinnati (Unsplash).jpg, CC0
+https://commons.wikimedia.org/wiki/File:Latte_artwork_cincinnati_(Unsplash).jpg
+The latte surface was replaced with lemon tea. The cup and saucer were retained.
+
+CC0 dedication
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The cat, pomegranate and tea surface were AI-generated assets. Aino handled compositing and export. The instrumental soundtrack was created for the demonstration.
