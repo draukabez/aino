@@ -1,0 +1,80 @@
+// Inverse mapping around the pixel centre; interpolate premultiplied colours.
+use crate::{Px, Res, scene::Layer};
+pub fn rotate(l: &mut Layer, degrees: i32, shear: i32, budget: &mut usize) -> Res<()> {
+    if degrees % 360 == 0 && shear == 0 {
+        return Ok(());
+    }
+    let (s, c) = match degrees.rem_euclid(360) {
+        0 => (0.0, 1.0),
+        90 => (1.0, 0.0),
+        180 => (0.0, -1.0),
+        270 => (-1.0, 0.0),
+        _ => (degrees as f32 * 0.017453293).sin_cos(),
+    };
+    let k = shear as f32 / 100.0;
+    let (w, h) = (l.w as f32, l.h as f32);
+    let nw = (w * c.abs() + h * (k * c - s).abs()).ceil() as usize;
+    let nh = (w * s.abs() + h * (k * s + c).abs()).ceil() as usize;
+    if nw > 8192 || nh > 8192 || nw * nh > 17000000 || nw * nh > *budget + l.w * l.h {
+        return Err("transformed layer too large".into());
+    }
+    *budget = *budget + l.w * l.h - nw * nh;
+    let mut dst = vec![[0u8; 4]; nw * nh];
+    let mut mask = Vec::new();
+    for y in 0..nh {
+        for x in 0..nw {
+            let dx = x as f32 + 0.5 - nw as f32 * 0.5;
+            let dy = y as f32 + 0.5 - nh as f32 * 0.5;
+            let u = c * dx + s * dy;
+            let v = c * dy - s * dx;
+            let xx = u - k * v + (w - 1.0) * 0.5;
+            let yy = v + (h - 1.0) * 0.5;
+            let ix = xx.floor() as i32;
+            let iy = yy.floor() as i32;
+            let fx = xx - ix as f32;
+            let fy = yy - iy as f32;
+            let mut sum = [0.0f32; 5];
+            for (i, j, t) in [
+                (ix, iy, (1.0 - fx) * (1.0 - fy)),
+                (ix + 1, iy, fx * (1.0 - fy)),
+                (ix, iy + 1, (1.0 - fx) * fy),
+                (ix + 1, iy + 1, fx * fy),
+            ] {
+                if i < 0 || j < 0 || i >= l.w as i32 || j >= l.h as i32 {
+                    continue;
+                }
+                let idx = j as usize * l.w + i as usize;
+                let p = l.pixels[idx];
+                let a = t * p[3] as f32;
+                sum[3] += a;
+                for b in 0..3 {
+                    sum[b] += a * p[b] as f32;
+                }
+                if !l.mask.is_empty() {
+                    sum[4] += a * l.mask[idx] as f32;
+                }
+            }
+            let p = &mut dst[y * nw + x];
+            p[3] = (sum[3] + 0.5) as u8;
+            if sum[3] > 0.0 {
+                for b in 0..3 {
+                    p[b] = (sum[b] / sum[3] + 0.5) as u8;
+                }
+            }
+            if !l.mask.is_empty() {
+                mask.push(if sum[3] > 0.0 {
+                    (sum[4] / sum[3] + 0.5) as u8
+                } else {
+                    0
+                });
+            }
+        }
+    }
+    l.x += ((w - nw as f32) * 0.5).floor() as i32;
+    l.y += ((h - nh as f32) * 0.5).floor() as i32;
+    l.w = nw;
+    l.h = nh;
+    l.pixels = dst;
+    l.mask = mask;
+    Ok(())
+}

@@ -1,0 +1,300 @@
+// Pixel centres, premultiplied interpolation, same coordinates for the layer mask.
+use crate::{
+    drawing::tuple,
+    scene::{number, Layer},
+    Px, Res,
+};
+fn sample(l: &Layer, x: f32, y: f32) -> (Px, u8) {
+    let i = x.floor() as i32;
+    let j = y.floor() as i32;
+    let u = x - i as f32;
+    let v = y - j as f32;
+    let mut sum = [0.0f32; 5];
+    for (a, b, f) in [
+        (i, j, (1.0 - u) * (1.0 - v)),
+        (i + 1, j, u * (1.0 - v)),
+        (i, j + 1, (1.0 - u) * v),
+        (i + 1, j + 1, u * v),
+    ] {
+        if a < 0 || b < 0 || a >= l.w as i32 || b >= l.h as i32 {
+            continue;
+        }
+        let idx = b as usize * l.w + a as usize;
+        let p = l.pixels[idx];
+        let t = f * p[3] as f32;
+        sum[3] += t;
+        for k in 0..3 {
+            sum[k] += t * p[k] as f32;
+        }
+        if !l.mask.is_empty() {
+            sum[4] += t * l.mask[idx] as f32;
+        }
+    }
+    let mut p = [0u8; 4];
+    p[3] = (sum[3] + 0.5) as u8;
+    if sum[3] > 0.0 {
+        for k in 0..3 {
+            p[k] = (sum[k] / sum[3] + 0.5) as u8;
+        }
+        return (p, (sum[4] / sum[3] + 0.5) as u8);
+    }
+    (p, 0)
+}
+// Re-render from the original on every scene edit. Each stamp only visits its support.
+pub fn warp(l: &mut Layer, pad: usize, s: &str) -> Res<()> {
+    let mut work = 0usize;
+    for (i, dab) in s.split_whitespace().enumerate() {
+        let (mode, data) = dab
+            .split_once(':')
+            .ok_or("warp expects mode:x,y,r,dx,dy,power")?;
+        if !matches!(mode, "push" | "grow" | "pinch" | "twirl") || i >= 2048 {
+            return Err("invalid warp mode or count".into());
+        }
+        let a = tuple(data, 6)?;
+        if a[2] < 1 || a[2] > 2048 || a[5].abs() > 100 {
+            return Err("invalid warp radius or strength".into());
+        }
+        let r = a[2] as f32;
+        let cx = a[0] as f32 + pad as f32;
+        let cy = a[1] as f32 + pad as f32;
+        let x1 = l.w.min((cx + r + 1.0) as usize);
+        let y1 = l.h.min((cy + r + 1.0) as usize);
+        let x0 = x1.min((cx - r) as usize);
+        let y0 = y1.min((cy - r) as usize);
+        let count = (x1 - x0) * (y1 - y0);
+        work += count;
+        if work > 80000000 {
+            return Err("warp workload too large".into());
+        }
+        let mut buf = Vec::with_capacity(count);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = y * l.w + x;
+                let u = x as f32 + 0.5 - cx;
+                let v = y as f32 + 0.5 - cy;
+                let f = 1.0 - (u * u + v * v) / (r * r);
+                if f <= 0.0 {
+                    buf.push((
+                        l.pixels[idx],
+                        if l.mask.is_empty() { 0 } else { l.mask[idx] },
+                    ));
+                    continue;
+                }
+                let t = f * f * a[5] as f32 * 0.01;
+                let (dx, dy) = match mode {
+                    "push" => (-t * a[3] as f32, -t * a[4] as f32),
+                    "grow" => (-0.8 * t * u, -0.8 * t * v),
+                    "pinch" => (t * u, t * v),
+                    _ => {
+                        let (s, c) = (-t * 1.6).sin_cos();
+                        ((c - 1.0) * u - s * v, s * u + (c - 1.0) * v)
+                    }
+                };
+                buf.push(sample(
+                    l,
+                    (x as f32 + dx).clamp(0.0, (l.w - 1) as f32),
+                    (y as f32 + dy).clamp(0.0, (l.h - 1) as f32),
+                ));
+            }
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (p, m) = buf[(y - y0) * (x1 - x0) + x - x0];
+                l.pixels[y * l.w + x] = p;
+                if !l.mask.is_empty() {
+                    l.mask[y * l.w + x] = m;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+// Homography from a unit square to a clockwise convex quad, inverted via cofactors.
+pub fn quad(l: &mut Layer, pad: usize, s: &str, budget: &mut usize) -> Res<()> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let mut a = Vec::new();
+    for x in s.split_whitespace() {
+        a.push(number(x, -32768, 32768)? as f32);
+    }
+    if a.len() != 8 {
+        return Err("quad requires four x y pairs".into());
+    }
+    for i in 0..4 {
+        let j = i * 2;
+        let k = (j + 2) % 8;
+        let m = (j + 4) % 8;
+        if (a[k] - a[j]) * (a[m + 1] - a[k + 1]) - (a[k + 1] - a[j + 1]) * (a[m] - a[k]) < 0.5 {
+            return Err("quad must be convex and clockwise".into());
+        }
+    }
+    let dx = a[0] - a[2] + a[4] - a[6];
+    let dy = a[1] - a[3] + a[5] - a[7];
+    let x1 = a[2] - a[4];
+    let y1 = a[3] - a[5];
+    let x2 = a[6] - a[4];
+    let y2 = a[7] - a[5];
+    let det = x1 * y2 - x2 * y1;
+    let g = (dx * y2 - x2 * dy) / det;
+    let h = (x1 * dy - dx * y1) / det;
+    let b = a[2] - a[0] + g * a[2];
+    let c = a[6] - a[0] + h * a[6];
+    let d = a[3] - a[1] + g * a[3];
+    let e = a[7] - a[1] + h * a[7];
+    let w = (l.w - 2 * pad) as f32;
+    let ht = (l.h - 2 * pad) as f32;
+    let r = pad as f32;
+    let mut left = 32768.0f32;
+    let mut top = left;
+    let mut right = -left;
+    let mut bottom = right;
+    for u in [-r / w, 1.0 + r / w] {
+        for v in [-r / ht, 1.0 + r / ht] {
+            let z = 1.0 + g * u + h * v;
+            if z < 0.0001 {
+                return Err("perspective crosses horizon".into());
+            }
+            let x = (b * u + c * v + a[0]) / z;
+            let y = (d * u + e * v + a[1]) / z;
+            left = left.min(x.floor());
+            top = top.min(y.floor());
+            right = right.max(x.ceil());
+            bottom = bottom.max(y.ceil());
+        }
+    }
+    let nw = (right - left) as usize;
+    let nh = (bottom - top) as usize;
+    if nw == 0
+        || nh == 0
+        || nw > 8192
+        || nh > 8192
+        || nw * nh > 17000000
+        || nw * nh > *budget + l.w * l.h
+    {
+        return Err("invalid perspective bounds".into());
+    }
+    *budget = *budget + l.w * l.h - nw * nh;
+    let mut pixels = Vec::with_capacity(nw * nh);
+    let mut mask = Vec::new();
+    for y in 0..nh {
+        for x in 0..nw {
+            let i = left + x as f32 + 0.5;
+            let j = top + y as f32 + 0.5;
+            let den = (b - i * g) * (e - j * h) - (c - i * h) * (d - j * g);
+            let u = ((i - a[0]) * (e - j * h) - (j - a[1]) * (c - i * h)) / den;
+            let v = ((j - a[1]) * (b - i * g) - (i - a[0]) * (d - j * g)) / den;
+            let xx = u * w + r;
+            let yy = v * ht + r;
+            let (p, m) = if xx >= 0.0 && yy >= 0.0 && xx < l.w as f32 && yy < l.h as f32 {
+                sample(
+                    l,
+                    (xx - 0.5).clamp(0.0, (l.w - 1) as f32),
+                    (yy - 0.5).clamp(0.0, (l.h - 1) as f32),
+                )
+            } else {
+                ([0; 4], 0)
+            };
+            pixels.push(p);
+            if !l.mask.is_empty() {
+                mask.push(m);
+            }
+        }
+    }
+    l.x += pad as i32 + left as i32;
+    l.y += pad as i32 + top as i32;
+    l.w = nw;
+    l.h = nh;
+    l.pixels = pixels;
+    l.mask = mask;
+    Ok(())
+}
+// Fixed perimeter, nine movable interior pins. Rasterize the 32 triangles in
+// destination space so adjacent cells share the same edges and never leave holes.
+type Point = (f32, f32);
+fn cross(a: Point, b: Point) -> f32 {
+    a.0 * b.1 - a.1 * b.0
+}
+fn sub(a: Point, b: Point) -> Point {
+    (a.0 - b.0, a.1 - b.1)
+}
+pub fn mesh(l: &mut Layer, pad: usize, s: &str) -> Res<()> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let w = (l.w - 2 * pad) as f32;
+    let h = (l.h - 2 * pad) as f32;
+    let mut src = [(0.0f32, 0.0f32); 25];
+    let mut dst = src;
+    let mut offsets = s.split_whitespace();
+    for j in 0..5 {
+        for i in 0..5 {
+            let k = j * 5 + i;
+            src[k] = (
+                pad as f32 + i as f32 * w * 0.25,
+                pad as f32 + j as f32 * h * 0.25,
+            );
+            dst[k] = src[k];
+            if i > 0 && j > 0 && i < 4 && j < 4 {
+                let v = tuple(offsets.next().ok_or("mesh expects nine offsets")?, 2)?;
+                dst[k].0 += v[0] as f32;
+                dst[k].1 += v[1] as f32;
+                if dst[k].0 <= pad as f32
+                    || dst[k].0 >= pad as f32 + w
+                    || dst[k].1 <= pad as f32
+                    || dst[k].1 >= pad as f32 + h
+                {
+                    return Err("mesh pin outside layer".into());
+                }
+            }
+        }
+    }
+    if offsets.next().is_some() {
+        return Err("mesh expects nine offsets".into());
+    }
+    let mut pixels = l.pixels.clone();
+    let mut mask = l.mask.clone();
+    for j in 0..4 {
+        for i in 0..4 {
+            let k = j * 5 + i;
+            for (a, b, c) in [(k, k + 1, k + 6), (k, k + 6, k + 5)] {
+                let ab = sub(dst[b], dst[a]);
+                let ac = sub(dst[c], dst[a]);
+                let det = cross(ab, ac);
+                if det <= 0.0 {
+                    return Err("folded mesh".into());
+                }
+                let u = sub(src[b], src[a]);
+                let v = sub(src[c], src[a]);
+                let x0 = dst[a].0.min(dst[b].0).min(dst[c].0) as usize;
+                let x1 = dst[a].0.max(dst[b].0).max(dst[c].0).ceil() as usize;
+                let y0 = dst[a].1.min(dst[b].1).min(dst[c].1) as usize;
+                let y1 = dst[a].1.max(dst[b].1).max(dst[c].1).ceil() as usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let p = sub((x as f32 + 0.5, y as f32 + 0.5), dst[a]);
+                        let m = cross(p, ac) / det;
+                        let n = cross(ab, p) / det;
+                        if m < -0.00001 || n < -0.00001 || m + n > 1.00001 {
+                            continue;
+                        }
+                        let xx = src[a].0 + m * u.0 + n * v.0 - 0.5;
+                        let yy = src[a].1 + m * u.1 + n * v.1 - 0.5;
+                        let (color, alpha) = sample(
+                            l,
+                            xx.clamp(0.0, l.w as f32 - 1.0),
+                            yy.clamp(0.0, l.h as f32 - 1.0),
+                        );
+                        pixels[y * l.w + x] = color;
+                        if !mask.is_empty() {
+                            mask[y * l.w + x] = alpha;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    l.pixels = pixels;
+    l.mask = mask;
+    Ok(())
+}

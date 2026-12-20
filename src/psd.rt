@@ -1,0 +1,178 @@
+// Photoshop v1, 8-bit RGB. Records are stored from bottom to top.
+// A negative record count signals transparency in channel 3 of the merged image.
+use crate::{
+    blend,
+    scene::{Doc, Layer},
+};
+fn short(v: &mut Vec<u8>, n: usize) {
+    v.extend_from_slice(&(n as u16).to_be_bytes());
+}
+fn long(v: &mut Vec<u8>, n: usize) {
+    v.extend_from_slice(&(n as u32).to_be_bytes());
+}
+fn reserve(v: &mut Vec<u8>) -> usize {
+    let i = v.len();
+    long(v, 0);
+    i
+}
+fn close(v: &mut Vec<u8>, at: usize) {
+    let n = v.len() - at - 4;
+    v[at..at + 4].copy_from_slice(&(n as u32).to_be_bytes());
+}
+fn rect(v: &mut Vec<u8>, l: &Layer) {
+    for n in [l.y, l.x, l.y + l.h as i32, l.x + l.w as i32] {
+        v.extend_from_slice(&n.to_be_bytes());
+    }
+}
+fn extra(v: &mut Vec<u8>, l: &Layer) {
+    let size = reserve(v);
+    if l.mask.is_empty() {
+        long(v, 0);
+    } else {
+        long(v, 20);
+        rect(v, l);
+        long(v, 0);
+    }
+    long(v, 0);
+    let start = v.len();
+    let bytes = l.name.as_bytes();
+    let len = bytes.len().min(255);
+    v.push(len as u8);
+    for &ch in &bytes[..len] {
+        v.push(if ch < 128 { ch } else { 95 });
+    }
+    while (v.len() - start) % 4 != 0 {
+        v.push(0);
+    }
+    v.extend_from_slice(b"8BIMluni");
+    let t = reserve(v);
+    let n = reserve(v);
+    let mut chars = 0u32;
+    for ch in l.name.chars() {
+        let cp = ch as usize;
+        if cp < 65536 {
+            short(v, cp);
+        } else {
+            short(v, 0xd800 + ((cp - 65536) >> 10));
+            short(v, 0xdc00 + ((cp - 65536) & 1023));
+            chars += 1;
+        }
+        chars += 1;
+    }
+    v[n..n + 4].copy_from_slice(&chars.to_be_bytes());
+    close(v, t);
+    if l.group != 0 {
+        v.extend_from_slice(b"8BIMlsct");
+        long(v, 12);
+        long(v, l.group as usize);
+        v.extend_from_slice(b"8BIMpass");
+    }
+    close(v, size);
+}
+// PackBits coding. A run consumes at most 128 bytes and never crosses a scanline.
+fn pack(out: &mut Vec<u8>, row: &[u8]) {
+    let mut i = 0;
+    while i < row.len() {
+        let mut n = 1;
+        while n < 128 && i + n < row.len() && row[i + n] == row[i] {
+            n += 1;
+        }
+        if n >= 3 {
+            out.push((257 - n) as u8);
+            out.push(row[i]);
+            i += n;
+        } else {
+            let start = i;
+            i += 1;
+            while i < row.len() && i - start < 128 {
+                if i + 2 < row.len() && row[i] == row[i + 1] && row[i] == row[i + 2] {
+                    break;
+                }
+                i += 1;
+            }
+            out.push((i - start - 1) as u8);
+            out.extend_from_slice(&row[start..i]);
+        }
+    }
+}
+fn plane(v: &mut Vec<u8>, l: &Layer, k: usize) {
+    if l.group != 0 {
+        short(v, 0);
+        return;
+    }
+    short(v, 1);
+    let table = v.len();
+    v.resize(table + 2 * l.h, 0);
+    let mut row = vec![0; l.w];
+    for y in 0..l.h {
+        let from = v.len();
+        for x in 0..l.w {
+            let idx = y * l.w + x;
+            row[x] = if k == 4 {
+                l.mask[idx]
+            } else {
+                l.pixels[idx][k]
+            };
+        }
+        pack(v, &row);
+        let n = v.len() - from;
+        let j = table + 2 * y;
+        v[j..j + 2].copy_from_slice(&(n as u16).to_be_bytes());
+    }
+}
+pub fn encode(d: &Doc) -> Vec<u8> {
+    let mut out = b"8BPS".to_vec();
+    short(&mut out, 1);
+    out.extend_from_slice(&[0; 6]);
+    short(&mut out, 4);
+    long(&mut out, d.h);
+    long(&mut out, d.w);
+    short(&mut out, 8);
+    short(&mut out, 3);
+    long(&mut out, 0);
+    long(&mut out, 0);
+    let section = reserve(&mut out);
+    let info = reserve(&mut out);
+    short(&mut out, 65536 - d.layers.len());
+    let mut data = Vec::new();
+    for l in &d.layers {
+        rect(&mut out, l);
+        let count = if l.mask.is_empty() { 4 } else { 5 };
+        short(&mut out, count);
+        for i in 0..count {
+            short(&mut out, [65535, 0, 1, 2, 65534][i]);
+            let at = data.len();
+            plane(&mut data, l, [3, 0, 1, 2, 4][i]);
+            long(&mut out, data.len() - at);
+        }
+        out.extend_from_slice(b"8BIM");
+        out.extend_from_slice(if l.group == 1 {
+            b"pass"
+        } else {
+            blend::KEYS[l.mode]
+        });
+        out.extend_from_slice(&[l.opacity, 0, if l.hidden { 2 } else { 0 }, 0]);
+        extra(&mut out, l);
+    }
+    out.extend_from_slice(&data);
+    drop(data);
+    if out.len() % 2 != 0 {
+        out.push(0);
+    }
+    close(&mut out, info);
+    long(&mut out, 0);
+    close(&mut out, section);
+    short(&mut out, 0);
+    for k in 0..4 {
+        for p in &d.merged {
+            // Photoshop stores composite RGB over a white matte when merged transparency exists.
+            let a = p[3] as u32;
+            out.push(if k == 3 {
+                p[3]
+            } else {
+                ((p[k] as u32 * a + 255 * (255 - a) + 127) / 255) as u8
+            });
+        }
+    }
+    out
+}

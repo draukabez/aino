@@ -1,0 +1,111 @@
+// Aino • standalone Rattle compositor
+#![dialect(Rust)]
+mod blend;
+mod distort;
+mod drawing;
+mod effects;
+mod fontdata;
+mod gallery;
+mod geometry;
+mod grade;
+mod import;
+mod kernel;
+mod outline;
+mod png;
+mod psd;
+mod scene;
+mod serif;
+type Px = [u8; 4];
+type Res<T> = Result<T, String>;
+// Single contact sheet in pick-map order. Groups reserve a slot.
+fn thumbnails(doc: &scene::Doc) -> Vec<u8> {
+    let mut dst = vec![[0u8; 4]; 64 * 44 * doc.layers.len()];
+    for (i, l) in doc.layers.iter().enumerate() {
+        if l.group != 0 {
+            continue;
+        }
+        let z = (64.0f32 / l.w as f32).min(44.0 / l.h as f32);
+        let w = (l.w as f32 * z).round().clamp(1.0, 64.0) as usize;
+        let h = (l.h as f32 * z).round().clamp(1.0, 44.0) as usize;
+        for y in 0..h {
+            for x in 0..w {
+                let j = ((2 * y + 1) * l.h / (2 * h)) * l.w + (2 * x + 1) * l.w / (2 * w);
+                let mut v = l.pixels[j];
+                if !l.mask.is_empty() {
+                    v[3] = kernel::mul(v[3], l.mask[j]);
+                }
+                dst[(i * 44 + (44 - h) / 2 + y) * 64 + (64 - w) / 2 + x] = v;
+            }
+        }
+    }
+    png::encode(64, 44 * doc.layers.len(), &dst)
+}
+fn run() -> Res<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 || args[1] == "--help" {
+        println!(
+            "Aino 0.3.2 | Rattle\naino INPUT.layer OUTPUT.png [OUTPUT.psd ...]\naino --check INPUT.layer\naino --unpack INPUT.psd EMPTY_DIRECTORY"
+        );
+        return Ok(());
+    }
+    if args[1] == "--version" {
+        println!("Aino 0.3.2 (Rattle)");
+        return Ok(());
+    }
+    if args[1] == "--unpack" {
+        if args.len() != 4 {
+            return Err("aino --unpack INPUT.psd EMPTY_DIRECTORY".into());
+        }
+        let data = std::fs::read(args[2].as_str()).map_err(|_| "cannot read PSD")?;
+        return import::unpack(&data, &args[3]);
+    }
+    let check = args[1] == "--check";
+    if args.len() < 3 || check && args.len() != 3 {
+        return Err("use aino --help".into());
+    }
+    let file = &args[if check { 2 } else { 1 }];
+    let input =
+        std::fs::read_to_string(file.as_str()).map_err(|_| format!("cannot read {}", file))?;
+    let base = match file.rfind('/') {
+        Some(i) => &file[..i + 1],
+        None => "",
+    };
+    let doc = scene::parse(&input, base)?;
+    if !check {
+        for name in &args[2..] {
+            if (!name.ends_with(".png")
+                && !name.ends_with(".psd")
+                && !name.ends_with(".pick")
+                && !name.ends_with(".thumb"))
+                || file == name
+            {
+                return Err("use .png or .psd outputs".into());
+            }
+        }
+        for name in &args[2..] {
+            let data = if name.ends_with(".thumb") {
+                thumbnails(&doc)
+            } else if name.ends_with(".pick") {
+                doc.pick.clone()
+            } else if name.ends_with(".png") {
+                png::encode(doc.w, doc.h, &doc.merged)
+            } else {
+                psd::encode(&doc)
+            };
+            std::fs::write(name.as_str(), &data[..])
+                .map_err(|_| format!("cannot write {}", name))?;
+        }
+    }
+    let count = doc.layers.iter().filter(|l| l.group == 0).count();
+    println!(
+        "{{\"width\":{},\"height\":{},\"layers\":{}}}",
+        doc.w, doc.h, count
+    );
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("aino: {}", e);
+        std::process::exit(1);
+    }
+}

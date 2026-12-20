@@ -1,0 +1,131 @@
+// Cubic knots are anchor, incoming control, outgoing control in local pixels.
+use crate::{
+    scene::{number, Options},
+    Px, Res,
+};
+type Point = (f32, f32);
+pub fn tuple(s: &str, n: usize) -> Res<Vec<i32>> {
+    let mut v = Vec::new();
+    for x in s.split(',') {
+        v.push(number(x, -32768, 32768)?);
+    }
+    if v.len() != n {
+        return Err(format!("expected {} comma-separated numbers", n));
+    }
+    Ok(v)
+}
+fn mid(a: Point, b: Point) -> Point {
+    ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)
+}
+fn flatten(out: &mut Vec<Point>, a: Point, b: Point, c: Point, d: Point, depth: usize) -> Res<()> {
+    // De Casteljau subdivision, including collinear reversals.
+    let ux = 3.0 * b.0 - 2.0 * a.0 - d.0;
+    let uy = 3.0 * b.1 - 2.0 * a.1 - d.1;
+    let vx = 3.0 * c.0 - 2.0 * d.0 - a.0;
+    let vy = 3.0 * c.1 - 2.0 * d.1 - a.1;
+    if depth == 12 || (ux * ux + uy * uy).max(vx * vx + vy * vy) < 0.6 {
+        if out.len() >= 32768 {
+            return Err("curve too complex".into());
+        }
+        out.push(d);
+        return Ok(());
+    }
+    let ab = mid(a, b);
+    let bc = mid(b, c);
+    let cd = mid(c, d);
+    let r = mid(ab, bc);
+    let s = mid(bc, cd);
+    let m = mid(r, s);
+    flatten(out, a, ab, r, m, depth + 1)?;
+    flatten(out, m, s, cd, d, depth + 1)
+}
+pub fn bezier(o: &Options<'_>) -> Res<Vec<Point>> {
+    let mut nodes = Vec::new();
+    for knot in o.get("knots", "").split_whitespace() {
+        let v = tuple(knot, 6)?;
+        nodes.push([
+            (v[0] as f32, v[1] as f32),
+            (v[2] as f32, v[3] as f32),
+            (v[4] as f32, v[5] as f32),
+        ]);
+    }
+    if nodes.len() < 2 || nodes.len() > 1024 {
+        return Err("path needs 2..1024 knots".into());
+    }
+    let mut pts = vec![nodes[0][0]];
+    for i in 1..nodes.len() + o.int("closed", "0", 0, 1)? as usize {
+        let a = nodes[i - 1];
+        let b = nodes[i % nodes.len()];
+        flatten(&mut pts, a[0], a[2], b[1], b[0], 0)?;
+    }
+    Ok(pts)
+}
+fn random(seed: &mut u32) -> f32 {
+    *seed = (*seed).wrapping_mul(1664525).wrapping_add(1013904223);
+    (*seed >> 8) as f32 / 8388608.0 - 1.0
+}
+// A pressure sample is x,y,percent. Keep unused distance across segment boundaries.
+pub fn paint(p: &mut [Px], w: usize, h: usize, ink: Px, o: &Options<'_>) -> Res<()> {
+    let size = o.int("brush", "24", 1, 1024)? as f32;
+    let step = (size * o.int("interval", "12", 1, 300)? as f32 / 100.0).max(0.5);
+    let scatter = size * o.int("scatter", "0", 0, 300)? as f32 / 100.0;
+    let jitter = o.int("jitter", "0", 0, 100)? as f32 / 100.0;
+    let flow = o.int("flow", "100", 1, 100)? as f32 / 100.0;
+    let hard = o.int("hardness", "85", 0, 100)? as f32 / 100.0;
+    let ratio = o.int("roundness", "100", 1, 100)? as f32 / 100.0;
+    let (s, c) = (o.int("tilt", "0", -360, 360)? as f32 * 0.017453293).sin_cos();
+    let mut seed = o.int("seed", "1", 0, 2147483647)? as u32;
+    let mut prev = [0.0f32; 3];
+    let mut next = 0.0f32;
+    let mut work = 0usize;
+    for (i, sample) in o.get("samples", "").split_whitespace().enumerate() {
+        let v = tuple(sample, 3)?;
+        if i >= 8192 || v[2] < 0 || v[2] > 100 {
+            return Err("invalid pressure or too many samples".into());
+        }
+        let b = [v[0] as f32, v[1] as f32, v[2] as f32 / 100.0];
+        if i == 0 {
+            prev = b;
+        }
+        let dx = b[0] - prev[0];
+        let dy = b[1] - prev[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        while next <= len {
+            let t = next / len.max(0.0001);
+            next += step;
+            let cx = prev[0] + dx * t + scatter * random(&mut seed);
+            let cy = prev[1] + dy * t + scatter * random(&mut seed);
+            let pressure = prev[2] + (b[2] - prev[2]) * t;
+            let r = (size * 0.5 * pressure * (1.0 + jitter * random(&mut seed))).max(0.5);
+            let side = (2.0 * r + 4.0) as usize;
+            work += side * side;
+            if work > 150000000 {
+                return Err("brush workload too large, increase interval".into());
+            }
+            for y in (cy - r - 1.0) as usize..h.min((cy + r + 2.0) as usize) {
+                for x in (cx - r - 1.0) as usize..w.min((cx + r + 2.0) as usize) {
+                    let u = x as f32 + 0.5 - cx;
+                    let v = y as f32 + 0.5 - cy;
+                    let a = c * u + s * v;
+                    let b = (c * v - s * u) / ratio;
+                    let dist = (a * a + b * b).sqrt();
+                    let coverage =
+                        ((r + 0.5 - dist) / ((1.0 - hard) * r + 0.5).max(1.0)).clamp(0.0, 1.0);
+                    let alpha = coverage * flow * pressure;
+                    if alpha > 0.0 {
+                        let q = &mut p[y * w + x];
+                        let old = q[3] as f32;
+                        *q = ink;
+                        q[3] = (old + (ink[3] as f32 - old) * alpha + 0.5) as u8;
+                    }
+                }
+            }
+        }
+        next -= len;
+        prev = b;
+    }
+    if work == 0 {
+        return Err("missing brush samples".into());
+    }
+    Ok(())
+}

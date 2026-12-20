@@ -1,0 +1,315 @@
+// Reader for the bounded RGB8 raster subset of Photoshop v1.
+// Unknown channels are skipped. Unsupported compression and group semantics are rejected.
+use crate::{Px, Res, blend, kernel, png};
+struct Reader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Res<&'a [u8]> {
+        if n > self.b.len() - self.i {
+            return Err("truncated PSD".into());
+        }
+        let at = self.i;
+        self.i += n;
+        Ok(&self.b[at..self.i])
+    }
+    fn child(&mut self, n: usize) -> Res<Reader<'a>> {
+        Ok(Reader {
+            b: self.take(n)?,
+            i: 0,
+        })
+    }
+    fn block(&mut self) -> Res<Reader<'a>> {
+        let n = self.long()?;
+        self.child(n)
+    }
+    fn byte(&mut self) -> Res<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn short(&mut self) -> Res<usize> {
+        let a = self.take(2)?;
+        Ok(u16::from_be_bytes([a[0], a[1]]) as usize)
+    }
+    fn long(&mut self) -> Res<usize> {
+        let a = self.take(4)?;
+        Ok(u32::from_be_bytes([a[0], a[1], a[2], a[3]]) as usize)
+    }
+    fn tag(&mut self, t: &[u8]) -> Res<()> {
+        if self.take(t.len())? != t {
+            return Err("unsupported PSD signature".into());
+        }
+        Ok(())
+    }
+    fn bounds(&mut self) -> Res<(i32, i32, usize, usize)> {
+        let y = self.long()? as i32;
+        let x = self.long()? as i32;
+        let bottom = self.long()? as i32;
+        let right = self.long()? as i32;
+        let w = right as i64 - x as i64;
+        let h = bottom as i64 - y as i64;
+        if !(-32768..=32768).contains(&x)
+            || !(-32768..=32768).contains(&y)
+            || w < 0
+            || h < 0
+            || w > 8192
+            || h > 8192
+            || w * h > 17000000
+        {
+            return Err("invalid or oversized PSD bounds".into());
+        }
+        Ok((x, y, w as usize, h as usize))
+    }
+}
+struct Entry {
+    bounds: (i32, i32, usize, usize),
+    channels: Vec<(usize, usize)>,
+    mode: String,
+    alpha: u8,
+    hide: bool,
+    group: usize,
+    name: String,
+    mask: Option<(i32, i32, usize, usize, u8, u8)>,
+}
+fn record(r: &mut Reader<'_>) -> Res<Entry> {
+    let bounds = r.bounds()?;
+    let nc = r.short()?;
+    if nc > 56 {
+        return Err("too many PSD channels".into());
+    }
+    let mut channels = Vec::new();
+    for _ in 0..nc {
+        channels.push((r.short()?, r.long()?));
+    }
+    r.tag(b"8BIM")?;
+    let key = r.take(4)?;
+    let mut mode = "";
+    for (i, &v) in blend::KEYS.iter().enumerate() {
+        if v == key {
+            mode = blend::NAMES[i];
+        }
+    }
+    if key == b"pass" {
+        mode = "normal";
+    }
+    if mode == "" {
+        return Err("unsupported PSD blend mode".into());
+    }
+    let alpha = r.byte()?;
+    if r.byte()? != 0 {
+        return Err("clipping groups not supported".into());
+    }
+    let hide = r.byte()? & 2 != 0;
+    r.take(1)?;
+    let mut e = r.block()?;
+    let mut m = e.block()?;
+    let mut mask = None;
+    if m.b.len() >= 18 {
+        let (x, y, w, h) = m.bounds()?;
+        let bg = m.byte()?;
+        let flags = m.byte()?;
+        mask = Some((x, y, w, h, bg, flags));
+    }
+    e.block()?;
+    let n = e.byte()?;
+    let mut name = String::new();
+    for &c in e.take(n as usize)? {
+        name.push(if c >= 32 && c < 127 { c as char } else { '_' });
+    }
+    e.take((3 - n as usize % 4) % 4)?;
+    let mut group = 0;
+    while e.i + 12 <= e.b.len() {
+        e.tag(b"8BIM")?;
+        let k = e.take(4)?;
+        let mut t = e.block()?;
+        if k == b"luni" {
+            name.clear();
+            let len = t.long()?;
+            if len > 4096 {
+                return Err("oversized layer name".into());
+            }
+            let mut lead = 0;
+            for _ in 0..len {
+                let mut ch = t.short()?;
+                if ch >= 0xd800 && ch < 0xdc00 {
+                    lead = ch;
+                    continue;
+                }
+                if ch >= 0xdc00 && ch < 0xe000 && lead != 0 {
+                    ch = 65536 + ((lead - 0xd800) << 10) + ch - 0xdc00;
+                }
+                lead = 0;
+                if let Some(c) = char::from_u32(ch as u32) {
+                    if name.len() < 200 && ch >= 32 {
+                        name.push(c);
+                    }
+                }
+            }
+        } else if k == b"lsct" || k == b"lsdk" {
+            group = t.long()?;
+        } else if k == b"lfx2" || k == b"vmsk" || k == b"vsms" {
+            return Err("flatten layer effects/vector masks before import".into());
+        }
+    }
+    name = name.replace('|', "_");
+    if name.trim().is_empty() {
+        name = "Layer".into();
+    }
+    Ok(Entry {
+        bounds,
+        channels,
+        mode: mode.into(),
+        alpha,
+        hide,
+        group,
+        name,
+        mask,
+    })
+}
+fn plane(mut r: Reader<'_>, w: usize, h: usize) -> Res<Vec<u8>> {
+    let kind = r.short()?;
+    if kind == 0 {
+        return Ok(r.take(w * h)?.to_vec());
+    }
+    if kind != 1 {
+        return Err("PSD needs RAW or RLE channels".into());
+    }
+    let mut lens = r.child(2 * h)?;
+    let mut out = Vec::with_capacity(w * h);
+    for _ in 0..h {
+        let mut row = r.child(lens.short()?)?;
+        let end = out.len() + w;
+        while row.i < row.b.len() {
+            let n = row.byte()? as usize;
+            if n < 128 {
+                out.extend_from_slice(row.take(n + 1)?);
+            } else if n > 128 {
+                let v = row.byte()?;
+                out.resize(out.len() + 257 - n, v);
+            }
+            if out.len() > end {
+                return Err("invalid RLE run".into());
+            }
+        }
+        if out.len() != end {
+            return Err("invalid RLE row".into());
+        }
+    }
+    Ok(out)
+}
+pub fn unpack(input: &[u8], dir: &str) -> Res<()> {
+    let mut file = Reader { b: input, i: 0 };
+    file.tag(b"8BPS\0\x01")?;
+    file.take(8)?;
+    let height = file.long()?;
+    let width = file.long()?;
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || width * height > 16777216
+        || file.short()? != 8
+        || file.short()? != 3
+    {
+        return Err("need 8-bit RGB PSD, up to 16 MP".into());
+    }
+    file.block()?;
+    file.block()?;
+    let mut section = file.block()?;
+    let mut r = section.block()?;
+    let count = (r.short()? as i16 as i32).abs() as usize;
+    if count == 0 || count > 256 {
+        return Err("need 1..256 layer records".into());
+    }
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        entries.push(record(&mut r)?);
+    }
+    let mut lines = vec![format!("canvas|{} {}", width, height)];
+    let mut stack = Vec::new();
+    let mut budget = 64000000;
+    for (i, e) in entries.iter().enumerate() {
+        let (x, y, w, h) = e.bounds;
+        if e.group != 0 {
+            for &(_, len) in &e.channels {
+                r.take(len)?;
+            }
+            if e.group == 3 {
+                stack.push(lines.len());
+                lines.push(String::new());
+            } else {
+                if e.hide || e.alpha != 255 {
+                    return Err("hidden or translucent groups unsupported".into());
+                }
+                let j = stack.pop().ok_or("unbalanced PSD groups")?;
+                lines[j] = format!("group|{}", e.name);
+                lines.push("end".into());
+            }
+            continue;
+        }
+        if w * h == 0 || w * h > budget {
+            return Err("empty or oversized PSD layer".into());
+        }
+        budget -= w * h;
+        let mut p: Vec<Px> = vec![[0, 0, 0, 255]; w * h];
+        let mut mask = Vec::new();
+        let mut seen = 0;
+        for &(id, len) in &e.channels {
+            let buf = r.child(len)?;
+            if id == 65534 {
+                if let Some((_, _, mw, mh, _, flags)) = e.mask {
+                    if flags & 2 == 0 {
+                        mask = plane(buf, mw, mh)?;
+                    }
+                }
+            } else if id <= 2 || id == 65535 {
+                let k = if id == 65535 { 3 } else { id };
+                let data = plane(buf, w, h)?;
+                seen |= 1 << k;
+                for j in 0..w * h {
+                    p[j][k] = data[j];
+                }
+            }
+        }
+        if seen & 7 != 7 {
+            return Err("missing raster RGB channels".into());
+        }
+        if let Some((mx, my, mw, mh, bg, flags)) = e.mask {
+            if !mask.is_empty() {
+                for j in 0..w * h {
+                    let a = x + (j % w) as i32 - mx;
+                    let b = y + (j / w) as i32 - my;
+                    let k = if a >= 0 && b >= 0 && (a as usize) < mw && (b as usize) < mh {
+                        mask[b as usize * mw + a as usize]
+                    } else {
+                        bg
+                    };
+                    p[j][3] = kernel::mul(p[j][3], if flags & 4 != 0 { 255 - k } else { k });
+                }
+            }
+        }
+        let name = format!("pixel-{}.png", i);
+        let path = format!("{}/{}", dir, name);
+        std::fs::write(path.as_str(), &png::encode(w, h, &p)[..])
+            .map_err(|_| "cannot write imported pixels")?;
+        lines.push(format!(
+            "image|{}|{} {} {} {}|#FFFFFF|file={}|opacity={}|hidden={}|blend={}",
+            e.name,
+            x,
+            y,
+            w,
+            h,
+            name,
+            (e.alpha as usize * 100 + 127) / 255,
+            if e.hide { 1 } else { 0 },
+            e.mode
+        ));
+    }
+    if !stack.is_empty() {
+        return Err("unbalanced group".into());
+    }
+    let path = format!("{}/import.layer", dir);
+    std::fs::write(path.as_str(), lines.join("\n").as_bytes())
+        .map_err(|_| "cannot write imported scene")?;
+    Ok(())
+}

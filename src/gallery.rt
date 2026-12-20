@@ -1,0 +1,81 @@
+use crate::{scene::number, Px, Res};
+fn gray(p: Px) -> i32 {
+    (54 * p[0] as i32 + 183 * p[1] as i32 + 19 * p[2] as i32) / 256
+}
+pub fn apply(p: &mut [Px], w: usize, h: usize, s: &str) -> Res<()> {
+    for (i, item) in s.split_whitespace().enumerate() {
+        let (name, value) = item
+            .split_once(':')
+            .ok_or("expected gallery=name:strength")?;
+        let power = number(value, 0, 100)?;
+        if i >= 12
+            || !matches!(
+                name,
+                "chrome"
+                    | "film"
+                    | "frost"
+                    | "amber"
+                    | "ink"
+                    | "sketch"
+                    | "emboss"
+                    | "split"
+                    | "print"
+                    | "cyan"
+                    | "noir"
+                    | "fade"
+            )
+        {
+            return Err("unknown gallery filter or too many filters".into());
+        }
+        if power == 0 {
+            continue;
+        }
+        let src = p.to_vec();
+        for j in 0..p.len() {
+            if src[j][3] == 0 {
+                continue;
+            }
+            let x = j % w;
+            let y = j / w;
+            let a = src[j];
+            let g = gray(a);
+            let right = src[y * w + (x + 1).min(w - 1)];
+            let below = src[(y + 1).min(h - 1) * w + x];
+            let edge = (gray(right) - g).abs() + (gray(below) - g).abs();
+            let dot = (x as i32 % 7 - 3).pow(2) + (y as i32 % 7 - 3).pow(2);
+            for k in 0..3 {
+                let v = a[k] as i32;
+                let n = match name {
+                    "chrome" => (v - 128) * 14 / 10 + 128 + (v - g) / 3,
+                    "film" => v * 8 / 10 + [40, 26, 32][k] + (g - 128) / 7,
+                    "frost" => v * 9 / 10 + [0, 20, 48][k],
+                    "amber" => v + [40, 8, -35][k],
+                    "ink" => {
+                        if edge > 24 {
+                            12
+                        } else {
+                            (v / 51) * 51
+                        }
+                    }
+                    "sketch" => 255 - 5 * edge,
+                    "emboss" => 128 + 3 * (v - below[k] as i32),
+                    "split" => {
+                        src[y * w + [x.saturating_sub(4), x, (x + 4).min(w - 1)][k]][k] as i32
+                    }
+                    "print" => {
+                        if (255 - g) * 16 > dot * 255 {
+                            [18, 22, 44][k]
+                        } else {
+                            [255, 240, 208][k]
+                        }
+                    }
+                    "cyan" => [5, 32, 69][k] + g * [221, 218, 180][k] / 255,
+                    "noir" => (g - 110) * 15 / 10 + 110,
+                    _ => v * 7 / 10 + [60, 53, 45][k],
+                };
+                p[j][k] = ((v * (100 - power) + n.clamp(0, 255) * power + 50) / 100) as u8;
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,182 @@
+use crate::{Px, blend};
+pub fn blur(p: &mut [Px], w: usize, h: usize, r: usize) {
+    if r == 0 {
+        return;
+    }
+    // Running box sums use premultiplied components to avoid dark fringes.
+    let mut tmp = p.to_vec();
+    let k = (r + 1) / 2;
+    for _ in 0..2 {
+        pass(p, &mut tmp, w, h, 1, w, k);
+        pass(&tmp, p, h, w, w, 1, k);
+    }
+}
+fn pass(src: &[Px], dst: &mut [Px], n: usize, lines: usize, step: usize, row: usize, r: usize) {
+    for j in 0..lines {
+        let base = j * row;
+        let mut a = [0u32; 4];
+        for i in 0..n + r {
+            if i < n {
+                let v = src[base + i * step];
+                let alpha = v[3] as u32;
+                a[3] += alpha;
+                for b in 0..3 {
+                    a[b] += v[b] as u32 * alpha;
+                }
+            }
+            if i > 2 * r {
+                let v = src[base + (i - 2 * r - 1) * step];
+                let alpha = v[3] as u32;
+                a[3] -= alpha;
+                for b in 0..3 {
+                    a[b] -= v[b] as u32 * alpha;
+                }
+            }
+            if i >= r {
+                let v = &mut dst[base + (i - r) * step];
+                v[3] = (a[3] / (2 * r + 1) as u32) as u8;
+                for b in 0..3 {
+                    v[b] = (a[b] / a[3].max(1)) as u8;
+                }
+            }
+        }
+    }
+}
+pub fn shadow(p: &mut [Px], w: usize, h: usize, dx: i32, dy: i32, r: usize, color: Px) {
+    let mut s = vec![[0u8; 4]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let tx = x as i32 + dx;
+            let ty = y as i32 + dy;
+            if tx >= 0 && tx < w as i32 && ty >= 0 && ty < h as i32 {
+                let mut v = color;
+                v[3] = crate::kernel::mul(v[3], p[y * w + x][3]);
+                s[ty as usize * w + tx as usize] = v;
+            }
+        }
+    }
+    blur(&mut s, w, h, r);
+    for i in 0..p.len() {
+        blend::over(&mut s[i], p[i], p[i][3], 0);
+        p[i] = s[i];
+    }
+}
+pub fn adjust(p: &mut [Px], gain: i32, sat: i32, contrast: i32, noise: i32) {
+    let mut seed = 1234567u32;
+    for v in p {
+        let grey = (v[0] as i32 * 54 + v[1] as i32 * 183 + v[2] as i32 * 19) / 256;
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let shift = gain + ((seed >> 24) as i32 - 128) * noise / 128;
+        for b in 0..3 {
+            let n = grey + (v[b] as i32 - grey) * sat / 100;
+            v[b] = ((n - 128) * contrast / 100 + 128 + shift).clamp(0, 255) as u8;
+        }
+    }
+}
+
+// Soft colour range matte. Remove the backing colour from mixed edge pixels.
+pub fn key(p: &mut [Px], rgb: Px, tolerance: i32, softness: i32, spill: i32) {
+    for v in p {
+        let d = (0..3)
+            .map(|k| v[k].abs_diff(rgb[k]) as i32)
+            .max()
+            .unwrap_or(0);
+        let a = ((d - tolerance) * 255 / softness.max(1)).clamp(0, 255);
+        if a == 255 {
+            continue;
+        }
+        v[3] = crate::kernel::mul(v[3], a as u8);
+        if a > 0 && spill > 0 {
+            for k in 0..3 {
+                let b = v[k] as i32;
+                let clean = ((255 * b - (255 - a) * rgb[k] as i32) / a).clamp(0, 255);
+                v[k] = ((clean * spill + b * (100 - spill) + 50) / 100) as u8;
+            }
+        }
+    }
+}
+
+// Fixed-cost chamfer distance transform, with a fractional edge for antialiasing.
+pub fn border(p: &mut [Px], w: usize, h: usize, r: usize, color: Px) {
+    let mut dist: Vec<u16> = p
+        .iter()
+        .map(|q| {
+            if q[3] == 0 {
+                30000
+            } else {
+                (255 - q[3] as u16) * 16 / 255
+            }
+        })
+        .collect();
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let mut d = dist[i];
+            if x > 0 {
+                d = d.min(dist[i - 1] + 16);
+            }
+            if y > 0 {
+                d = d.min(dist[i - w] + 16);
+                if x > 0 {
+                    d = d.min(dist[i - w - 1] + 23);
+                }
+                if x + 1 < w {
+                    d = d.min(dist[i - w + 1] + 23);
+                }
+            }
+            dist[i] = d;
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            let mut d = dist[i];
+            if x + 1 < w {
+                d = d.min(dist[i + 1] + 16);
+            }
+            if y + 1 < h {
+                d = d.min(dist[i + w] + 16);
+                if x > 0 {
+                    d = d.min(dist[i + w - 1] + 23);
+                }
+                if x + 1 < w {
+                    d = d.min(dist[i + w + 1] + 23);
+                }
+            }
+            dist[i] = d;
+            let weight = ((r as i32 + 1) * 16 - d as i32).clamp(0, 16);
+            if weight > 0 && p[i][3] < 255 {
+                let mut bg = color;
+                bg[3] = (weight * color[3] as i32 / 16) as u8;
+                blend::over(&mut bg, p[i], p[i][3], 0);
+                p[i] = bg;
+            }
+        }
+    }
+}
+
+// The alpha gradient of a softened silhouette provides the two bevel slopes.
+pub fn bevel(p: &mut [Px], w: usize, h: usize, r: usize, depth: i32) {
+    let mut relief = p.to_vec();
+    blur(&mut relief, w, h, r);
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            if p[i][3] == 0 {
+                continue;
+            }
+            let delta = relief[i + 1][3] as i32 + relief[i + w][3] as i32
+                - relief[i - 1][3] as i32
+                - relief[i - w][3] as i32;
+            let light = (delta * depth * (r as i32 + 1) / 600).clamp(-255, 255);
+            for k in 0..3 {
+                let b = p[i][k] as i32;
+                p[i][k] = (b + if light < 0 {
+                    b * light / 255
+                } else {
+                    (255 - b) * light / 255
+                }) as u8;
+            }
+        }
+    }
+}

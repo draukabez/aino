@@ -1,0 +1,25 @@
+// Channel operations use the Rattle dialect with explicit contracts.
+// Build without --unproved to check the obligations.
+#![dialect(Rattle)]
+
+#[total]
+pub fn mul(a: u8, b: u8) -> u8
+    ensures { result ≤ 255 }
+{
+    let n: u32 = (a as u32) * (b as u32) + 127;
+    (n / 255) as u8
+}
+
+#[total]
+pub fn inv(x: u8) -> u8
+    ensures { result + x ≡ 255 }
+{
+    255 - x
+}
+
+#[total]
+pub fn dark(a: u8, b: u8) -> u8
+    ensures { result ≤ a × result ≤ b }
+{
+    if a < b { a } else { b }
+}

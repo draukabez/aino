@@ -1,0 +1,138 @@
+use crate::kernel::{dark, inv, mul};
+use crate::{Px, Res};
+pub const KEYS: [&[u8]; 19] = [
+    b"norm", b"mul ", b"scrn", b"over", b"dark", b"lite", b"diff", b"hLit", b"lddg", b"fsub",
+    b"sLit", b"smud", b"div ", b"idiv", b"lbrn", b"lLit", b"pLit", b"hMix", b"fdiv",
+];
+pub const NAMES: [&str; 19] = [
+    "normal",
+    "multiply",
+    "screen",
+    "overlay",
+    "darken",
+    "lighten",
+    "difference",
+    "hardlight",
+    "add",
+    "subtract",
+    "softlight",
+    "exclusion",
+    "dodge",
+    "burn",
+    "linearburn",
+    "linearlight",
+    "pinlight",
+    "hardmix",
+    "divide",
+];
+pub fn mode(s: &str) -> Res<usize> {
+    for i in 0..NAMES.len() {
+        if NAMES[i] == s {
+            return Ok(i);
+        }
+    }
+    Err(format!("invalid blend: {}", s))
+}
+fn overlay(a: u8, b: u8) -> u8 {
+    if a < 128 {
+        mul(a * 2, b)
+    } else {
+        inv(mul(inv(a) * 2, inv(b)))
+    }
+}
+fn channel(a: u8, b: u8, m: usize) -> u8 {
+    match m {
+        1 => mul(a, b),
+        2 => inv(mul(inv(a), inv(b))),
+        3 => overlay(a, b),
+        4 => dark(a, b),
+        5 => a.max(b),
+        6 => a.abs_diff(b),
+        7 => overlay(b, a),
+        8 => a.saturating_add(b),
+        9 => a.saturating_sub(b),
+        10 => {
+            let u = a as f32 / 255.0;
+            let v = b as f32 / 255.0;
+            let d = if u <= 0.25 {
+                ((16.0 * u - 12.0) * u + 4.0) * u
+            } else {
+                u.sqrt()
+            };
+            let val = if v <= 0.5 {
+                u - (1.0 - 2.0 * v) * u * (1.0 - u)
+            } else {
+                u + (2.0 * v - 1.0) * (d - u)
+            };
+            (val * 255.0 + 0.5) as u8
+        }
+        11 => (a as i32 + b as i32 - 2 * mul(a, b) as i32).clamp(0, 255) as u8,
+        12 => {
+            if a == 0 {
+                0
+            } else if b == 255 {
+                255
+            } else {
+                (a as u32 * 255 / (255 - b as u32)).min(255) as u8
+            }
+        }
+        13 => {
+            if a == 255 {
+                255
+            } else if b == 0 {
+                0
+            } else {
+                (255 - ((255 - a as u32) * 255 / b as u32).min(255)) as u8
+            }
+        }
+        14 => a.saturating_sub(255 - b),
+        15 => (a as i32 + 2 * b as i32 - 255).clamp(0, 255) as u8,
+        16 => {
+            if b < 128 {
+                a.min(2 * b)
+            } else {
+                a.max((b - 128) * 2)
+            }
+        }
+        17 => {
+            if a as u16 + b as u16 >= 255 {
+                255
+            } else {
+                0
+            }
+        }
+        18 => {
+            if b == 0 {
+                255
+            } else {
+                (a as u32 * 255 / b as u32).min(255) as u8
+            }
+        }
+        _ => b,
+    }
+}
+// Straight-alpha Porter-Duff source-over. Integers retain the full denominator until rounding.
+pub fn over(dst: &mut Px, src: Px, alpha: u8, m: usize) {
+    if alpha == 0 {
+        return;
+    }
+    if dst[3] == 0 || (alpha == 255 && m == 0) {
+        *dst = src;
+        dst[3] = alpha;
+        return;
+    }
+    let s = alpha as u32;
+    let d = dst[3] as u32;
+    let a = (255 - s) * d;
+    let b = (255 - d) * s;
+    let c = d * s;
+    let sum = a + b + c;
+    for k in 0..3 {
+        dst[k] = ((a * dst[k] as u32
+            + b * src[k] as u32
+            + c * channel(dst[k], src[k], m) as u32
+            + sum / 2)
+            / sum) as u8;
+    }
+    dst[3] = ((sum + 127) / 255) as u8;
+}

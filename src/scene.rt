@@ -1,0 +1,827 @@
+use crate::{blend, effects, kernel, outline, png, Px, Res};
+pub struct Layer {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: usize,
+    pub h: usize,
+    pub opacity: u8,
+    pub mode: usize,
+    pub hidden: bool,
+    pub group: u8,
+    pub pixels: Vec<Px>,
+    pub mask: Vec<u8>,
+}
+pub struct Doc {
+    pub w: usize,
+    pub h: usize,
+    pub layers: Vec<Layer>,
+    pub merged: Vec<Px>,
+    pub pick: Vec<u8>,
+}
+pub fn number(s: &str, lo: i32, hi: i32) -> Res<i32> {
+    if let Ok(v) = s.parse::<i32>() {
+        if v >= lo && v <= hi {
+            return Ok(v);
+        }
+    }
+    Err(format!("expected {}..{}, got '{}'", lo, hi, s))
+}
+fn nums(s: &str, n: usize) -> Res<Vec<i32>> {
+    let mut v = Vec::new();
+    for t in s.split_whitespace() {
+        v.push(number(t, -32768, 32768)?);
+    }
+    if v.len() != n {
+        return Err(format!("expected {} numbers", n));
+    }
+    Ok(v)
+}
+pub fn color(s: &str) -> Res<Px> {
+    let a = s.as_bytes();
+    if (a.len() != 7 && a.len() != 9) || a[0] != 35 {
+        return Err(format!("expected #RRGGBB[AA], got {}", s));
+    }
+    let mut v = [255u8; 4];
+    for i in 0..(a.len() - 1) / 2 {
+        let mut val = 0;
+        for j in 1..3 {
+            let d = a[i * 2 + j];
+            val = val * 16
+                + match d {
+                    48..=57 => d - 48,
+                    65..=70 => d - 55,
+                    97..=102 => d - 87,
+                    _ => return Err("bad hex digit".into()),
+                };
+        }
+        v[i] = val;
+    }
+    Ok(v)
+}
+pub struct Options<'a> {
+    items: Vec<(&'a str, &'a str)>,
+}
+impl<'a> Options<'a> {
+    pub fn get<'b>(&'b self, k: &str, fallback: &'b str) -> &'b str {
+        for &(key, v) in &self.items {
+            if k == key {
+                return v;
+            }
+        }
+        fallback
+    }
+    pub fn int(&self, k: &str, fallback: &str, lo: i32, hi: i32) -> Res<i32> {
+        number(self.get(k, fallback), lo, hi)
+    }
+}
+fn coverage(x: f32, y: f32, w: f32, h: f32, r: f32, ellipse: bool) -> u8 {
+    let a = w * 0.5;
+    let b = h * 0.5;
+    let u = (x - a).abs();
+    let v = (y - b).abs();
+    let d = if ellipse {
+        (((u * u) / (a * a) + (v * v) / (b * b)).sqrt() - 1.0) * a.min(b)
+    } else {
+        let dx = u - a + r;
+        let dy = v - b + r;
+        let t = dx.max(0.0);
+        let q = dy.max(0.0);
+        (t * t + q * q).sqrt() + dx.max(dy).min(0.0) - r
+    };
+    ((0.5 - d) * 255.0 + 0.5) as u8
+}
+fn shape(p: &mut [Px], w: usize, h: usize, base: Px, ell: bool, o: &Options<'_>) -> Res<()> {
+    let fill = o.get("to", "");
+    let b = if fill == "" { base } else { color(fill)? };
+    let axis = o.get("axis", "y");
+    if !matches!(axis, "x" | "y" | "diagonal" | "radial") {
+        return Err("invalid axis".into());
+    }
+    let r = (o.int("radius", "0", 0, 8192)? as f32).min(w.min(h) as f32 * 0.5);
+    let border = o.int("ring", "0", 0, 8192)? as f32;
+    let fw = w as f32;
+    let fh = h as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let xx = x as f32 + 0.5;
+            let yy = y as f32 + 0.5;
+            let mut a = coverage(xx, yy, fw, fh, r, ell);
+            if border > 0.0 && border * 2.0 < fw.min(fh) {
+                a = a.saturating_sub(coverage(
+                    xx - border,
+                    yy - border,
+                    fw - 2.0 * border,
+                    fh - 2.0 * border,
+                    (r - border).max(0.0),
+                    ell,
+                ));
+            }
+            let mut v = base;
+            if b != base {
+                let u = xx / fw;
+                let t = yy / fh;
+                let f = match axis {
+                    "x" => u,
+                    "diagonal" => (u + t) * 0.5,
+                    "radial" => {
+                        let dx = 2.0 * u - 1.0;
+                        let dy = 2.0 * t - 1.0;
+                        (dx * dx + dy * dy).sqrt().min(1.0)
+                    }
+                    _ => t,
+                };
+                for k in 0..4 {
+                    v[k] = (base[k] as f32 * (1.0 - f) + b[k] as f32 * f + 0.5) as u8;
+                }
+            }
+            v[3] = kernel::mul(a, v[3]);
+            p[y * w + x] = v;
+        }
+    }
+    Ok(())
+}
+fn stroke(p: &mut [Px], w: usize, h: usize, pts: &[(f32, f32)], ink: Px, r: f32) {
+    for i in 1..pts.len() {
+        let (ax, ay) = pts[i - 1];
+        let (bx, by) = pts[i];
+        let dx = bx - ax;
+        let dy = by - ay;
+        for y in (ay.min(by) - r - 1.0) as usize..h.min((ay.max(by) + r + 2.0) as usize) {
+            for x in (ax.min(bx) - r - 1.0) as usize..w.min((ax.max(bx) + r + 2.0) as usize) {
+                let u = x as f32 + 0.5 - ax;
+                let v = y as f32 + 0.5 - ay;
+                let t = ((u * dx + v * dy) / (dx * dx + dy * dy).max(0.0001)).clamp(0.0, 1.0);
+                let a = u - t * dx;
+                let b = v - t * dy;
+                let alpha = kernel::mul(ink[3], ((r + 0.5 - (a * a + b * b).sqrt()) * 255.0) as u8);
+                if alpha > p[y * w + x][3] {
+                    let mut c = ink;
+                    c[3] = alpha;
+                    p[y * w + x] = c;
+                }
+            }
+        }
+    }
+}
+fn image(p: &mut [Px], w: usize, h: usize, base: &str, file: &str) -> Res<()> {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file == ".."
+        || file.contains(':')
+    {
+        return Err("use a PNG filename next to the scene".into());
+    }
+    let path = format!("{}{}", base, file);
+    let bytes = std::fs::read(path.as_str()).map_err(|_| format!("cannot read {}", file))?;
+    let (iw, ih, src) = png::decode(&bytes)?;
+    resize(p, w, h, &src, iw, ih);
+    Ok(())
+}
+fn resize(p: &mut [Px], w: usize, h: usize, src: &[Px], iw: usize, ih: usize) {
+    for y in 0..h {
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) * iw as f32 / w as f32 - 0.5).max(0.0);
+            let fy = ((y as f32 + 0.5) * ih as f32 / h as f32 - 0.5).max(0.0);
+            let ix = (fx as usize).min(iw - 1);
+            let iy = (fy as usize).min(ih - 1);
+            let x1 = (ix + 1).min(iw - 1);
+            let y1 = (iy + 1).min(ih - 1);
+            let u = fx - ix as f32;
+            let v = fy - iy as f32;
+            let mut sum = [0.0f32; 4];
+            for (idx, t) in [
+                (ix + iy * iw, (1.0 - u) * (1.0 - v)),
+                (x1 + iy * iw, u * (1.0 - v)),
+                (ix + y1 * iw, (1.0 - u) * v),
+                (x1 + y1 * iw, u * v),
+            ] {
+                let q = src[idx];
+                let a = t * q[3] as f32;
+                sum[3] += a;
+                for k in 0..3 {
+                    sum[k] += q[k] as f32 * a;
+                }
+            }
+            let px = &mut p[y * w + x];
+            px[3] = (sum[3] + 0.5) as u8;
+            if sum[3] > 0.0 {
+                for k in 0..3 {
+                    px[k] = (sum[k] / sum[3] + 0.5) as u8;
+                }
+            }
+        }
+    }
+}
+fn layer(
+    f: &[&str],
+    base: &str,
+    budget: &mut usize,
+    doc: &Doc,
+    objects: &[(String, usize, usize, Vec<Px>)],
+) -> Res<Layer> {
+    let mut o = Options { items: Vec::new() };
+    for field in &f[4..] {
+        let (k, v) = field.split_once('=').ok_or("expected key=value")?;
+        if !matches!(
+            k,
+            "to" | "axis"
+                | "radius"
+                | "ring"
+                | "text"
+                | "size"
+                | "weight"
+                | "spacing"
+                | "align"
+                | "file"
+                | "points"
+                | "brush"
+                | "opacity"
+                | "blend"
+                | "hidden"
+                | "blur"
+                | "shadow"
+                | "noise"
+                | "gain"
+                | "sat"
+                | "contrast"
+                | "mask"
+                | "flip"
+                | "angle"
+                | "skew"
+                | "feather"
+                | "invertmask"
+                | "maskfile"
+                | "clip"
+                | "leading"
+                | "locked"
+                | "sharp"
+                | "smooth"
+                | "detailradius"
+                | "pixelate"
+                | "hue"
+                | "temp"
+                | "tint"
+                | "gamma"
+                | "black"
+                | "white"
+                | "shadows"
+                | "highlights"
+                | "vignette"
+                | "curve"
+                | "red"
+                | "green"
+                | "blue"
+                | "steps"
+                | "filter"
+                | "threshold"
+                | "low"
+                | "high"
+                | "keycolor"
+                | "tolerance"
+                | "softness"
+                | "despill"
+                | "border"
+                | "bordercolor"
+                | "bevel"
+                | "depth"
+                | "knots"
+                | "closed"
+                | "fill"
+                | "ref"
+                | "samples"
+                | "flow"
+                | "hardness"
+                | "interval"
+                | "jitter"
+                | "scatter"
+                | "roundness"
+                | "tilt"
+                | "seed"
+                | "mesh"
+                | "warp"
+                | "quad"
+                | "gallery"
+                | "slant"
+                | "stretch"
+                | "baseline"
+                | "font"
+                | "valign"
+                | "decoration"
+                | "arc"
+                | "wordspace"
+                | "kern"
+        ) {
+            return Err(format!("unknown option {}", k));
+        }
+        if o.items.iter().any(|&(key, _)| key == k) {
+            return Err(format!("duplicate {}", k));
+        }
+        o.items.push((k, v));
+    }
+    let pos = nums(f[2], 4)?;
+    if pos[2] < 1 || pos[3] < 1 || pos[2] > 8192 || pos[3] > 8192 {
+        return Err("layer dimensions 1..8192".into());
+    }
+    let w = pos[2] as usize;
+    let h = pos[3] as usize;
+    let blur = o.int("blur", "0", 0, 200)? as usize;
+    let shadow = o.get("shadow", "");
+    let mut dx = 0;
+    let mut dy = 0;
+    let mut sr = 0;
+    let mut ink = [0; 4];
+    if shadow != "" {
+        let a: Vec<&str> = shadow.split_whitespace().collect();
+        if a.len() != 4 {
+            return Err("shadow=dx dy radius #RRGGBBAA".into());
+        }
+        dx = number(a[0], -500, 500)?;
+        dy = number(a[1], -500, 500)?;
+        sr = number(a[2], 0, 200)? as usize;
+        ink = color(a[3])?;
+    }
+    let border = o.int("border", "0", 0, 200)? as usize;
+    let bevel = o.int("bevel", "0", 0, 100)? as usize;
+    let pad = if blur + sr + border + bevel == 0 && shadow == "" {
+        0
+    } else {
+        blur + sr + border + bevel + dx.abs().max(dy.abs()) as usize + 2
+    };
+    let ww = w + pad * 2;
+    let hh = h + pad * 2;
+    if ww * hh > 17000000 || ww * hh > *budget {
+        return Err("layer pixel budget exceeded".into());
+    }
+    *budget -= ww * hh;
+    let mut p = vec![[0u8; 4]; w * h];
+    let c = color(f[3])?;
+    match f[0] {
+        "rect" | "ellipse" => shape(&mut p, w, h, c, f[0] == "ellipse", &o)?,
+        "text" => {
+            let size = o.int("size", "32", 1, 2048)?;
+            let weight = o.get("weight", "bold");
+            if weight != "bold" && weight != "regular" {
+                return Err("weight=bold or regular".into());
+            }
+            let lines: Vec<&str> = o.get("text", "").split("\\n").collect();
+            let leading = o.int("leading", "145", 50, 600)? as usize;
+            if lines.len() > 256 {
+                return Err("too many lines".into());
+            }
+            let step = (size as usize * leading / 100).max(1);
+            let height = (lines.len() - 1) * step;
+            let margin = (h as f32 - size as f32 - height as f32) * 0.5;
+            let shift = match o.get("valign", "center") {
+                "center" => 0.0,
+                "top" => -margin,
+                "bottom" => margin,
+                _ => return Err("invalid vertical alignment".into()),
+            } + o.int("baseline", "0", -8192, 8192)? as f32;
+            for (i, line) in lines.iter().enumerate() {
+                let offset = (i * step) as f32 - height as f32 * 0.5;
+                outline::text(
+                    &mut p,
+                    w,
+                    h,
+                    line,
+                    weight == "bold",
+                    size as usize,
+                    o.int("spacing", "0", -100, 500)?,
+                    o.get("align", "left"),
+                    c,
+                    offset + shift,
+                    &o,
+                )?;
+            }
+        }
+        "adjust" => {
+            for y in 0..h {
+                for x in 0..w {
+                    let tx = x as i32 + pos[0];
+                    let ty = y as i32 + pos[1];
+                    if tx >= 0 && ty >= 0 && tx < doc.w as i32 && ty < doc.h as i32 {
+                        p[y * w + x] = doc.merged[ty as usize * doc.w + tx as usize];
+                    }
+                }
+            }
+        }
+        "smart" => {
+            let id = o.get("ref", "");
+            let obj = objects
+                .iter()
+                .find(|a| a.0.as_str() == id)
+                .ok_or("unknown smart object")?;
+            resize(&mut p, w, h, &obj.3, obj.1, obj.2);
+        }
+        "paint" => crate::drawing::paint(&mut p, w, h, c, &o)?,
+        "path" => {
+            let pts = crate::drawing::bezier(&o)?;
+            if o.get("fill", "") != "" {
+                outline::polygon(&mut p, w, h, &pts, color(o.get("fill", ""))?);
+            }
+            let width = o.int("brush", "4", 0, 1024)?;
+            if width > 0 {
+                let mut line = vec![[0u8; 4]; w * h];
+                stroke(&mut line, w, h, &pts, c, width as f32 * 0.5);
+                for i in 0..p.len() {
+                    blend::over(&mut p[i], line[i], line[i][3], 0);
+                }
+            }
+        }
+        "image" => image(&mut p, w, h, base, o.get("file", ""))?,
+        "polygon" | "stroke" => {
+            let mut pts = Vec::new();
+            for pair in o.get("points", "").split_whitespace() {
+                let (x, y) = pair.split_once(',').ok_or("points=x,y x,y ...")?;
+                pts.push((
+                    number(x, -32768, 32768)? as f32,
+                    number(y, -32768, 32768)? as f32,
+                ));
+            }
+            if pts.len() < if f[0] == "stroke" { 2 } else { 3 } || pts.len() > 2048 {
+                return Err("invalid point count".into());
+            }
+            if f[0] == "stroke" {
+                stroke(
+                    &mut p,
+                    w,
+                    h,
+                    &pts,
+                    c,
+                    o.int("brush", "5", 1, 1024)? as f32 * 0.5,
+                );
+            } else {
+                outline::polygon(&mut p, w, h, &pts, c);
+            }
+        }
+        _ => return Err(format!("unknown layer {}", f[0])),
+    }
+    match o.get("flip", "none") {
+        "x" => {
+            for row in p.chunks_mut(w) {
+                row.reverse();
+            }
+        }
+        "y" => {
+            p.reverse();
+            for row in p.chunks_mut(w) {
+                row.reverse();
+            }
+        }
+        "none" => {}
+        _ => return Err("flip=x or y".into()),
+    }
+    if o.get("keycolor", "") != "" {
+        effects::key(
+            &mut p,
+            color(o.get("keycolor", ""))?,
+            o.int("tolerance", "24", 0, 255)?,
+            o.int("softness", "25", 0, 255)?,
+            o.int("despill", "40", 0, 100)?,
+        );
+    }
+    let gain = o.int("gain", "0", -255, 255)?;
+    let sat = o.int("sat", "100", 0, 300)?;
+    let contrast = o.int("contrast", "100", 0, 300)?;
+    let noise = o.int("noise", "0", 0, 128)?;
+    if gain != 0 || sat != 100 || contrast != 100 || noise != 0 {
+        effects::adjust(&mut p, gain, sat, contrast, noise);
+    }
+    crate::grade::apply(&mut p, w, h, &o)?;
+    crate::gallery::apply(&mut p, w, h, o.get("gallery", ""))?;
+    if pad > 0 {
+        let mut expanded = vec![[0; 4]; ww * hh];
+        for y in 0..h {
+            let at = (y + pad) * ww + pad;
+            expanded[at..at + w].copy_from_slice(&p[y * w..(y + 1) * w]);
+        }
+        p = expanded;
+        if bevel > 0 {
+            effects::bevel(&mut p, ww, hh, bevel, o.int("depth", "75", -200, 200)?);
+        }
+        if border > 0 {
+            effects::border(
+                &mut p,
+                ww,
+                hh,
+                border,
+                color(o.get("bordercolor", "#FFFFFF"))?,
+            );
+        }
+        effects::blur(&mut p, ww, hh, blur);
+        if shadow != "" {
+            effects::shadow(&mut p, ww, hh, dx, dy, sr, ink);
+        }
+    }
+    let mut mask = Vec::new();
+    let spec = o.get("mask", "");
+    let file = o.get("maskfile", "");
+    if !spec.is_empty() {
+        let (kind, rest) = spec
+            .split_once(' ')
+            .ok_or("expected mask kind and coordinates")?;
+        if kind == "polygon" {
+            let mut pts = Vec::new();
+            for pair in rest.split_whitespace() {
+                let (x, y) = pair.split_once(',').ok_or("mask=polygon x,y ...")?;
+                pts.push((
+                    number(x, -32768, 32768)? as f32 + pad as f32,
+                    number(y, -32768, 32768)? as f32 + pad as f32,
+                ));
+            }
+            if pts.len() < 3 || pts.len() > 4096 {
+                return Err("polygon mask requires 3..4096 points".into());
+            }
+            let mut tmp = vec![[0; 4]; ww * hh];
+            outline::polygon(&mut tmp, ww, hh, &pts, [255; 4]);
+            for v in tmp {
+                mask.push(v[3]);
+            }
+        } else {
+            if kind != "rect" && kind != "ellipse" {
+                return Err("mask must be rect, polygon or ellipse".into());
+            }
+            let m = nums(rest, 4)?;
+            if m[2] < 1 || m[3] < 1 {
+                return Err("invalid mask size".into());
+            }
+            for y in 0..hh {
+                for x in 0..ww {
+                    mask.push(coverage(
+                        (x as i32 - pad as i32 - m[0]) as f32 + 0.5,
+                        (y as i32 - pad as i32 - m[1]) as f32 + 0.5,
+                        m[2] as f32,
+                        m[3] as f32,
+                        0.0,
+                        kind == "ellipse",
+                    ));
+                }
+            }
+        }
+    }
+    if !file.is_empty() {
+        let mut tmp = vec![[0; 4]; w * h];
+        image(&mut tmp, w, h, base, file)?;
+        if mask.is_empty() {
+            mask = vec![255; ww * hh];
+        }
+        for y in 0..hh {
+            for x in 0..ww {
+                let i = y * ww + x;
+                if x < pad || x >= w + pad || y < pad || y >= h + pad {
+                    mask[i] = 0;
+                    continue;
+                }
+                let v = tmp[(y - pad) * w + x - pad];
+                mask[i] = kernel::mul(mask[i], kernel::mul(v[0], v[3]));
+            }
+        }
+    }
+    if !mask.is_empty() {
+        let feather = o.int("feather", "0", 0, 200)? as usize;
+        if feather > 0 {
+            let mut tmp: Vec<Px> = mask.iter().map(|&a| [0, 0, 0, a]).collect();
+            effects::blur(&mut tmp, ww, hh, feather);
+            for i in 0..mask.len() {
+                mask[i] = tmp[i][3];
+            }
+        }
+        if o.int("invertmask", "0", 0, 1)? != 0 {
+            for x in &mut mask {
+                *x = 255 - *x;
+            }
+        }
+    }
+    let mut result = Layer {
+        name: f[1].into(),
+        x: pos[0] - pad as i32,
+        y: pos[1] - pad as i32,
+        w: ww,
+        h: hh,
+        pixels: p,
+        mask,
+        opacity: ((o.int("opacity", "100", 0, 100)? * 255 + 50) / 100) as u8,
+        mode: blend::mode(o.get("blend", "normal"))?,
+        hidden: o.int("hidden", "0", 0, 1)? != 0,
+        group: 0,
+    };
+    crate::distort::warp(&mut result, pad, o.get("warp", ""))?;
+    crate::distort::mesh(&mut result, pad, o.get("mesh", ""))?;
+    crate::distort::quad(&mut result, pad, o.get("quad", ""), budget)?;
+    crate::geometry::rotate(
+        &mut result,
+        o.int("angle", "0", -3600, 3600)?,
+        o.int("skew", "0", -200, 200)?,
+        budget,
+    )?;
+    if o.int("clip", "0", 0, 1)? != 0 {
+        let lower = doc
+            .layers
+            .iter()
+            .rev()
+            .find(|l| l.group == 0)
+            .ok_or("clip requires a preceding layer")?;
+        if result.mask.is_empty() {
+            result.mask = vec![255; result.w * result.h];
+        }
+        for y in 0..result.h {
+            for x in 0..result.w {
+                let a = result.x + x as i32 - lower.x;
+                let b = result.y + y as i32 - lower.y;
+                let alpha =
+                    if a < 0 || b < 0 || a >= lower.w as i32 || b >= lower.h as i32 || lower.hidden
+                    {
+                        0
+                    } else {
+                        let i = b as usize * lower.w + a as usize;
+                        kernel::mul(
+                            kernel::mul(lower.pixels[i][3], lower.opacity),
+                            if lower.mask.is_empty() {
+                                255
+                            } else {
+                                lower.mask[i]
+                            },
+                        )
+                    };
+                let i = y * result.w + x;
+                result.mask[i] = kernel::mul(result.mask[i], alpha);
+            }
+        }
+    }
+    Ok(result)
+}
+fn composite(doc: &mut Doc, l: &Layer, adjust: bool) {
+    if l.hidden {
+        return;
+    }
+    for y in 0..l.h {
+        let ty = l.y + y as i32;
+        if ty < 0 || ty >= doc.h as i32 {
+            continue;
+        }
+        for x in 0..l.w {
+            let tx = l.x + x as i32;
+            if tx < 0 || tx >= doc.w as i32 {
+                continue;
+            }
+            let i = y * l.w + x;
+            let src = l.pixels[i];
+            let mut a = kernel::mul(l.opacity, src[3]);
+            if !l.mask.is_empty() {
+                a = kernel::mul(a, l.mask[i]);
+            }
+            if adjust {
+                let dst = &mut doc.merged[ty as usize * doc.w + tx as usize];
+                let alpha = dst[3];
+                if alpha > 0 {
+                    dst[3] = 255;
+                    blend::over(
+                        dst,
+                        src,
+                        if l.mask.is_empty() {
+                            l.opacity
+                        } else {
+                            kernel::mul(l.opacity, l.mask[i])
+                        },
+                        l.mode,
+                    );
+                    dst[3] = alpha;
+                }
+                continue;
+            }
+            if a > 12 {
+                let idx = 2 * (ty as usize * doc.w + tx as usize);
+                let value = (doc.layers.len() + 1) as u16;
+                doc.pick[idx..idx + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            blend::over(
+                &mut doc.merged[ty as usize * doc.w + tx as usize],
+                src,
+                a,
+                l.mode,
+            );
+        }
+    }
+}
+pub fn parse(input: &str, base: &str) -> Res<Doc> {
+    parse_inner(input, base, &mut 64000000, true)
+}
+fn parse_inner(input: &str, base: &str, budget: &mut usize, root: bool) -> Res<Doc> {
+    let mut doc = Doc {
+        w: 0,
+        h: 0,
+        layers: Vec::new(),
+        merged: Vec::new(),
+        pick: Vec::new(),
+    };
+    let mut stack: Vec<String> = Vec::new();
+    let mut objects = Vec::new();
+    let mut object_id = String::new();
+    let mut body = String::new();
+    let mut count = 0;
+    for (line, raw) in input.lines().enumerate() {
+        let s = raw.trim();
+        if s.is_empty() || s.starts_with("//") {
+            continue;
+        }
+        let f: Vec<&str> = s.split('|').map(|v| v.trim()).collect();
+        let n = line + 1;
+        if doc.w == 0 {
+            if f.len() != 2 || f[0] != "canvas" {
+                return Err("first line: canvas|width height".into());
+            }
+            let v = nums(f[1], 2)?;
+            if v[0] < 1 || v[0] > 8192 || v[1] < 1 || v[1] > 8192 || v[0] * v[1] > 16777216 {
+                return Err("canvas 1..8192, max 16 MP".into());
+            }
+            doc.w = v[0] as usize;
+            doc.h = v[1] as usize;
+            if !root {
+                if doc.w * doc.h > *budget {
+                    return Err("smart object exceeds pixel budget".into());
+                }
+                *budget -= doc.w * doc.h;
+            }
+            doc.pick = vec![0; doc.w * doc.h * 2];
+            doc.merged = vec![[0; 4]; doc.w * doc.h];
+            continue;
+        }
+        if s == "endobject" {
+            if object_id.is_empty() {
+                return Err("unexpected endobject".into());
+            }
+            let src = parse_inner(&body, base, budget, false)?;
+            objects.push((object_id.clone(), src.w, src.h, src.merged));
+            object_id.clear();
+            body.clear();
+            continue;
+        }
+        if f[0] == "object" {
+            if !root
+                || !object_id.is_empty()
+                || f.len() != 3
+                || f[1].is_empty()
+                || objects.len() >= 128
+                || objects.iter().any(|a| a.0.as_str() == f[1])
+            {
+                return Err("invalid, duplicate or nested object".into());
+            }
+            object_id = f[1].into();
+            body = format!("canvas|{}\n", f[2]);
+            continue;
+        }
+        if !object_id.is_empty() {
+            body.push_str(s);
+            body.push('\n');
+            continue;
+        }
+        if doc.layers.len() >= 256 {
+            return Err("max 256 records".into());
+        }
+        if (f[0] == "group" && f.len() == 2) || (f[0] == "end" && f.len() == 1) {
+            let (name, group) = if f[0] == "group" {
+                if stack.len() >= 5 {
+                    return Err("max group depth 5".into());
+                }
+                stack.push(f[1].into());
+                ("</Layer group>".to_string(), 3)
+            } else {
+                (stack.pop().ok_or("unexpected end")?, 1)
+            };
+            doc.layers.push(Layer {
+                name,
+                group,
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                opacity: 255,
+                mode: 0,
+                hidden: false,
+                pixels: Vec::new(),
+                mask: Vec::new(),
+            });
+            continue;
+        }
+        if f.len() < 4 || f[1].is_empty() || f[1].len() > 255 {
+            return Err(format!("line {}: kind|name|x y w h|#RRGGBB", n));
+        }
+        let l = layer(&f, base, budget, &doc, &objects)
+            .map_err(|e| format!("line {} ({}): {}", n, f[1], e))?;
+        composite(&mut doc, &l, f[0] == "adjust");
+        doc.layers.push(l);
+        count += 1;
+    }
+    if !object_id.is_empty() {
+        return Err("missing endobject".into());
+    }
+    if !stack.is_empty() {
+        return Err("missing group end".into());
+    }
+    if count == 0 {
+        return Err("no layers".into());
+    }
+    Ok(doc)
+}

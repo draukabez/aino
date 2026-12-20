@@ -1,0 +1,343 @@
+// PNG uses unassociated alpha. Decode RGB, RGBA and grayscale images without libpng.
+use crate::{Px, Res};
+fn crc(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for i in 0..256 {
+        let mut k = i as u32;
+        for _ in 0..8 {
+            k = (k >> 1) ^ if k & 1 != 0 { 0xedb88320 } else { 0 };
+        }
+        table[i] = k;
+    }
+    let mut v = !0u32;
+    for &b in data {
+        v = (v >> 8) ^ table[((v as u8) ^ b) as usize];
+    }
+    !v
+}
+fn block(out: &mut Vec<u8>, name: &[u8], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(name);
+    out.extend_from_slice(data);
+    let c = crc(&out[start..]);
+    out.extend_from_slice(&c.to_be_bytes());
+}
+fn adler(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for seg in data.chunks(4000) {
+        for &x in seg {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+pub fn encode(w: usize, h: usize, pixels: &[Px]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut head = (w as u32).to_be_bytes().to_vec();
+    head.extend_from_slice(&(h as u32).to_be_bytes());
+    head.extend_from_slice(&[8, 6, 0, 0, 0]);
+    block(&mut out, b"IHDR", &head);
+    let mut raw = Vec::with_capacity((4 * w + 1) * h);
+    for line in pixels.chunks(w) {
+        raw.push(0);
+        for p in line {
+            raw.extend_from_slice(p);
+        }
+    }
+    let mut z = vec![120u8, 1];
+    let mut left = raw.len();
+    for s in raw.chunks(65535) {
+        left -= s.len();
+        z.push(if left == 0 { 1 } else { 0 });
+        let n = s.len() as u16;
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&(!n).to_le_bytes());
+        z.extend_from_slice(s);
+    }
+    z.extend_from_slice(&adler(&raw).to_be_bytes());
+    block(&mut out, b"IDAT", &z);
+    block(&mut out, b"IEND", &[]);
+    out
+}
+struct Bits<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+type Fall<T> = Result<T, &'static str>;
+impl<'a> Bits<'a> {
+    fn get(&mut self, n: usize) -> Fall<usize> {
+        if self.pos + n > self.bytes.len() * 8 {
+            return Err("truncated DEFLATE");
+        }
+        let mut v = 0;
+        for i in 0..n {
+            v |= (((self.bytes[self.pos / 8] >> (self.pos % 8)) & 1) as usize) << i;
+            self.pos += 1;
+        }
+        Ok(v)
+    }
+}
+struct Tree {
+    count: [usize; 16],
+    values: Vec<usize>,
+}
+impl Tree {
+    fn new(lens: &[usize]) -> Fall<Tree> {
+        let mut count = [0; 16];
+        let mut values = Vec::new();
+        let mut left = 1;
+        for k in 1..16 {
+            for (i, &n) in lens.iter().enumerate() {
+                if n == k {
+                    count[k] += 1;
+                    values.push(i);
+                }
+            }
+            left *= 2;
+            if count[k] > left {
+                return Err("invalid Huffman tree");
+            }
+            left -= count[k];
+        }
+        Ok(Tree { count, values })
+    }
+    fn read(&self, r: &mut Bits<'_>) -> Fall<usize> {
+        let mut v = 0;
+        let mut start = 0;
+        for k in 1..16 {
+            v = v * 2 + r.get(1)?;
+            let n = self.count[k];
+            if v < n {
+                return Ok(self.values[start + v]);
+            }
+            start += n;
+            v -= n;
+        }
+        Err("invalid Huffman symbol")
+    }
+}
+fn tables(r: &mut Bits<'_>, kind: usize) -> Fall<(Tree, Tree)> {
+    if kind == 1 {
+        let mut a = vec![8; 288];
+        a[144..256].fill(9);
+        a[256..280].fill(7);
+        return Ok((Tree::new(&a)?, Tree::new(&[5; 32])?));
+    }
+    let nl = r.get(5)? + 257;
+    let nd = r.get(5)? + 1;
+    let nc = r.get(4)? + 4;
+    let order = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut lens = [0; 19];
+    for i in 0..nc {
+        lens[order[i]] = r.get(3)?;
+    }
+    let codes = Tree::new(&lens)?;
+    let mut all = Vec::new();
+    while all.len() < nl + nd {
+        let c = codes.read(r)?;
+        let (n, v) = match c {
+            16 => (3 + r.get(2)?, *all.last().ok_or("missing repeat")?),
+            17 => (3 + r.get(3)?, 0),
+            18 => (11 + r.get(7)?, 0),
+            _ => (1, c),
+        };
+        if all.len() + n > nl + nd {
+            return Err("bad repeat");
+        }
+        for _ in 0..n {
+            all.push(v);
+        }
+    }
+    Ok((Tree::new(&all[..nl])?, Tree::new(&all[nl..])?))
+}
+fn be(b: &[u8]) -> usize {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+}
+fn inflate(z: &[u8], limit: usize) -> Fall<Vec<u8>> {
+    if z.len() < 6
+        || z[0] & 15 != 8
+        || z[1] & 32 != 0
+        || (z[0] as usize * 256 + z[1] as usize) % 31 != 0
+    {
+        return Err("invalid zlib");
+    }
+    let mut r = Bits {
+        bytes: &z[2..z.len() - 4],
+        pos: 0,
+    };
+    let mut out = Vec::with_capacity(limit);
+    loop {
+        let last = r.get(1)?;
+        let kind = r.get(2)?;
+        if kind == 3 {
+            return Err("reserved DEFLATE block");
+        }
+        if kind == 0 {
+            r.pos = (r.pos + 7) & !7;
+            let n = r.get(16)?;
+            if n + r.get(16)? != 65535 || out.len() + n > limit {
+                return Err("bad stored block");
+            }
+            let i = r.pos / 8;
+            if i + n > r.bytes.len() {
+                return Err("short block");
+            }
+            out.extend_from_slice(&r.bytes[i..i + n]);
+            r.pos += 8 * n;
+        } else {
+            let (lit, dist) = tables(&mut r, kind)?;
+            loop {
+                let c = lit.read(&mut r)?;
+                if c == 256 {
+                    break;
+                }
+                if out.len() >= limit {
+                    return Err("excess PNG pixels");
+                }
+                if c < 256 {
+                    out.push(c as u8);
+                    continue;
+                }
+                if c > 285 {
+                    return Err("bad length");
+                }
+                let base = [
+                    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67,
+                    83, 99, 115, 131, 163, 195, 227, 258,
+                ];
+                let n = base[c - 257]
+                    + if c < 265 || c == 285 {
+                        0
+                    } else {
+                        r.get((c - 261) / 4)?
+                    };
+                let d = dist.read(&mut r)?;
+                if d > 29 {
+                    return Err("bad distance");
+                }
+                let back = if d < 4 {
+                    d + 1
+                } else {
+                    let k = d / 2 - 1;
+                    ((2 + d % 2) << k) + 1 + r.get(k)?
+                };
+                if back > out.len() || out.len() + n > limit {
+                    return Err("invalid PNG reference");
+                }
+                for _ in 0..n {
+                    let v = out[out.len() - back];
+                    out.push(v);
+                }
+            }
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    if out.len() != limit || adler(&out) as usize != be(&z[z.len() - 4..]) {
+        return Err("PNG size/checksum mismatch");
+    }
+    Ok(out)
+}
+pub fn decode(bytes: &[u8]) -> Res<(usize, usize, Vec<Px>)> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("expected PNG, use layer.py for JPEG".into());
+    }
+    let mut i = 8;
+    let mut z = Vec::new();
+    let (mut w, mut h, mut n) = (0, 0, 0);
+    let mut end = false;
+    while i + 12 <= bytes.len() {
+        let len = be(&bytes[i..]);
+        let stop = i + 8 + len;
+        if stop + 4 > bytes.len() || crc(&bytes[i + 4..stop]) as usize != be(&bytes[stop..]) {
+            return Err("PNG chunk checksum".into());
+        }
+        let data = &bytes[i + 8..stop];
+        let ty = &bytes[i + 4..i + 8];
+        if ty == b"IHDR" && len == 13 && i == 8 {
+            w = be(data);
+            h = be(&data[4..]);
+            if w == 0
+                || h == 0
+                || w > 16384
+                || h > 16384
+                || w * h > 20000000
+                || data[8] != 8
+                || data[10..] != [0, 0, 0]
+            {
+                return Err("need 8-bit, non-interlaced PNG up to 20 MP".into());
+            }
+            n = match data[9] {
+                0 => 1,
+                2 => 3,
+                4 => 2,
+                6 => 4,
+                _ => return Err("convert palette PNG to RGBA".into()),
+            };
+        } else if ty == b"IDAT" {
+            z.extend_from_slice(data);
+        } else if ty == b"IEND" {
+            end = true;
+            break;
+        } else if ty == b"tRNS" {
+            return Err("convert tRNS PNG to RGBA".into());
+        }
+        i = stop + 4;
+    }
+    if !end || n == 0 {
+        return Err("incomplete PNG".into());
+    }
+    let stride = w * n + 1;
+    let mut buf = inflate(&z, h * stride)?;
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let t = buf[y * stride];
+        for j in 1..stride {
+            let k = y * stride + j;
+            let a = if j > n { buf[k - n] as i32 } else { 0 };
+            let b = if y > 0 { buf[k - stride] as i32 } else { 0 };
+            let c = if j > n && y > 0 {
+                buf[k - n - stride] as i32
+            } else {
+                0
+            };
+            let pred = match t {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => (a + b) / 2,
+                4 => {
+                    let da = (b - c).abs();
+                    let db = (a - c).abs();
+                    let dc = (a + b - 2 * c).abs();
+                    if da <= db && da <= dc {
+                        a
+                    } else if db <= dc {
+                        b
+                    } else {
+                        c
+                    }
+                }
+                _ => return Err("unknown PNG filter".into()),
+            };
+            buf[k] = buf[k].wrapping_add(pred as u8);
+        }
+        for s in buf[y * stride + 1..(y + 1) * stride].chunks(n) {
+            pixels.push(match n {
+                1 => [s[0], s[0], s[0], 255],
+                2 => [s[0], s[0], s[0], s[1]],
+                3 => [s[0], s[1], s[2], 255],
+                _ => [s[0], s[1], s[2], s[3]],
+            });
+        }
+    }
+    Ok((w, h, pixels))
+}
