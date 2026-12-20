@@ -1,0 +1,3 @@
+#!/bin/sh
+# Compatibility entry point for Layer 0.1–0.3 scripts.
+exec "$(dirname "$0")/aino" "$@"
