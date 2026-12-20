@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Aino Studio 0.3.2</title>
+    <link rel="icon" href="aino.ico" type="image/x-icon" />
+    <link href="style.css" rel="stylesheet" />
+  </head>
+  <body>
+    <header>
+      <div class="logo">
+        <img src="aino.png" alt="" width="34" height="34" />
+        <div class="wordmark">Aino<span>Studio</span></div>
+      </div>
+      <button id="new" data-i="plus">Создать</button
+      ><button id="open" data-i="folder">Открыть</button>
+      <input
+        hidden
+        id="files"
+        type="file"
+        accept=".layer,.layerpack,.psd,image/*"
+        multiple
+      />
+      <button id="find" title="Поиск команд  Ctrl+K">
+        Команды <kbd>Ctrl K</kbd></button
+      ><strong id="name">altitude.layer</strong>
+      <select id="language" title="Language" aria-label="Language">
+        <option value="en" lang="en">English</option>
+        <option value="ru" lang="ru">Русский</option>
+        <option value="es" lang="es">Español</option>
+        <option value="fr" lang="fr">Français</option>
+        <option value="de" lang="de">Deutsch</option>
+        <option value="pt" lang="pt">Português</option>
+        <option value="zh" lang="zh">简体中文</option>
+      </select>
+      <button id="drafts" title="Автосохранение и восстановление">
+        <span id="saveState">Черновики</span>
+      </button>
+      <button id="save" data-i="save">Сохранить</button>
+      <select id="format" aria-label="Формат экспорта">
+        <option>PSD</option>
+        <option>PNG</option>
+        <option>JPEG</option>
+        <option>WebP</option>
+      </select>
+      <button id="export" data-i="export" class="accent">Экспорт</button>
+    </header>
+    <main>
+      <aside id="left">
+        <div class="bar">
+          <b>Слои</b><span id="count"></span
+          ><button id="copy" data-i="copy" title="Дублировать"></button
+          ><button id="delete" data-i="trash" title="Удалить"></button>
+        </div>
+        <div class="row slim">
+          <input id="filterLayers" placeholder="Поиск слоя" /><button
+            id="group"
+            title="Сгруппировать отмеченные слои"
+            data-i="folder"
+          ></button>
+        </div>
+        <div id="stack"></div>
+        <div class="bar">
+          <button id="up" data-i="up">Выше</button
+          ><button id="down" data-i="down">Ниже</button>
+        </div>
+      </aside>
+      <div id="rail"></div>
+      <section>
+        <nav>
+          <button data-i="undo" id="undo" title="Отменить Ctrl+Z"></button
+          ><button id="redo" data-i="redo" title="Вернуть Ctrl+Y"></button
+          ><i></i>
+          <button
+            id="move"
+            class="active"
+            data-i="move"
+            title="Переместить выбранный слой (V)"
+          ></button>
+          <button id="brush" data-i="pen" title="Кисть (B)"></button>
+          <button id="addText" data-i="text" title="Текст (T)"></button>
+          <button id="addRect" data-i="rect" title="Прямоугольник (R)"></button>
+          <button id="addEllipse" data-i="ellipse" title="Эллипс (O)"></button>
+          <button
+            id="image"
+            data-i="image"
+            title="Добавить изображение"
+          ></button
+          ><input id="pic" type="file" accept="image/*" hidden /> <i></i
+          ><button id="source" data-i="code" title="Редактор исходного кода">
+            Код
+          </button>
+        </nav>
+        <div id="editing" hidden>
+          <strong id="objectName"></strong
+          ><button id="cancelObject">Отменить</button
+          ><button id="applyObject" class="accent">Обновить все копии</button>
+        </div>
+        <div id="work">
+          <div id="board">
+            <img id="preview" alt="" draggable="false" /><canvas
+              id="ink"
+            ></canvas>
+            <img id="baseline" alt="" hidden />
+            <div id="guides" hidden></div>
+            <canvas id="selection" hidden></canvas>
+            <div id="box"></div>
+            <svg id="handles" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+        </div>
+        <footer>
+          <button id="fit" title="Вписать">Вписать</button
+          ><button id="native" title="Исходный размер">1:1</button
+          ><span id="status">Подготовка холста…</span
+          ><button id="minus" data-i="minus" title="Уменьшить"></button
+          ><button id="zoom" title="Вписать"></button
+          ><button id="plus" data-i="plus" title="Увеличить"></button>
+        </footer>
+      </section>
+      <aside id="right">
+        <div class="bar">
+          <b>Свойства</b><button id="canvas" data-i="canvas">Холст</button>
+        </div>
+        <div id="props"></div>
+        <div id="extra"></div>
+      </aside>
+    </main>
+    <dialog id="recovery">
+      <div class="bar">
+        <b>Восстановление проектов</b><button id="dismiss">Закрыть</button>
+      </div>
+      <p>
+        Последние 10 проектов на этом компьютере. Открытие создаёт отдельную
+        копию.
+      </p>
+      <div id="draftList"></div>
+    </dialog>
+    <dialog id="galleryDialog">
+      <div class="bar">
+        <b>Галерея фильтров</b><button id="before">До / после</button
+        ><button id="closeGallery">Отмена</button
+        ><button class="accent" id="applyFilter">Применить</button>
+      </div>
+      <div class="galleryBody">
+        <div class="proof"><img id="proof" alt="Предпросмотр" /></div>
+        <div class="settings">
+          <div id="presets"></div>
+          <div id="strength"></div>
+        </div>
+      </div>
+      <p id="proofStatus"></p>
+    </dialog>
+    <dialog id="modal">
+      <div class="bar">
+        <b>Исходный код проекта</b><button id="cancel">Закрыть</button
+        ><button id="apply" class="accent">Применить</button>
+      </div>
+      <textarea id="code" spellcheck="false"></textarea>
+      <p id="err"></p>
+    </dialog>
+    <dialog id="finder">
+      <input
+        id="query"
+        placeholder="Поиск инструмента или команды…"
+        autocomplete="off"
+      />
+      <div id="matches"></div>
+    </dialog>
+    <dialog id="versions">
+      <div class="bar">
+        <b>История и снимки</b><button id="mark">Снимок</button
+        ><button id="closeHistory">Закрыть</button>
+      </div>
+      <div id="log"></div>
+    </dialog>
+    <dialog id="variants">
+      <div class="bar">
+        <b>Серия макетов</b><button id="vclose">Закрыть</button
+        ><button id="runVariants" class="accent">Скачать ZIP</button>
+      </div>
+      <p>
+        Одна строка на макет. Имена текстовых слоёв в первой строке. Разделитель
+        — точка с запятой.
+      </p>
+      <textarea id="data"></textarea>
+      <p id="vstatus"></p>
+    </dialog>
+    <script src="i18n.js"></script>
+    <script src="app.js"></script>
+    <script src="tools.js"></script>
+    <script src="studio.js"></script>
+    <script src="canvas.js"></script>
+  </body>
+</html>
