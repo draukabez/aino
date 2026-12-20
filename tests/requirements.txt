@@ -1,0 +1,2 @@
+Pillow>=10.1
+psd-tools[composite]==1.28.0
